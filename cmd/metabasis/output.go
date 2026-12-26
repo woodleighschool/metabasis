@@ -76,7 +76,7 @@ func writeDeletion(writer io.Writer, jsonOutput bool, report deleteReport) error
 func writePlanText(writer io.Writer, title string, event intent.Intent, plan planner.Plan) error {
 	style := newTextStyle(writer)
 	var text strings.Builder
-	fmt.Fprintf(&text, "%s %s\n", style.result("✓", color.FgHiGreen, reportText(plan.Subject)), title)
+	fmt.Fprintf(&text, "%s %s\n", style.result("→", color.FgHiYellow, reportText(plan.Subject)), title)
 	if plan.User.UserPrincipalName != "" && plan.User.UserPrincipalName != plan.Subject {
 		fmt.Fprintf(&text, "  Resolved: %s\n", reportText(plan.User.UserPrincipalName))
 	}
@@ -96,9 +96,12 @@ func writePlanText(writer io.Writer, title string, event intent.Intent, plan pla
 		}
 		fmt.Fprintf(&text, "  %s: %s/%s (%s)\n", label, reportText(accepted.Source), reportText(accepted.ID), accepted.Phase)
 	}
-	if len(plan.PresentGroups)+len(plan.AbsentGroups) == 0 {
+	switch {
+	case plan.State == "":
+		text.WriteString("  No membership changes\n")
+	case len(plan.PresentGroups)+len(plan.AbsentGroups) == 0:
 		fmt.Fprintf(&text, "  %s\n", noChangeReason(plan))
-	} else {
+	default:
 		text.WriteString("  Memberships:\n")
 		for _, group := range plan.PresentGroups {
 			state := "already present"

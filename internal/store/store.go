@@ -208,13 +208,13 @@ ON CONFLICT (subject) DO UPDATE SET
 		return nil
 	})
 	if err != nil {
-		return "", fmt.Errorf("change intent: %w", err)
+		return "", err
 	}
 	return previous, nil
 }
 
 func intentNotFound(source, id string) error {
-	return fmt.Errorf("intent %q/%q not found", source, id)
+	return fmt.Errorf("intent %q not found", source+"/"+id)
 }
 
 // LockSubject acquires a session advisory lock on a dedicated pool connection.

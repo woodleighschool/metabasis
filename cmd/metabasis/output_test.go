@@ -108,8 +108,31 @@ func TestEventPreviewDistinguishesProposedAndSatisfiedMemberships(t *testing.T) 
 			t.Errorf("missing %q: %s", want, output.String())
 		}
 	}
-	if strings.Count(output.String(), "→") != 2 {
-		t.Fatalf("invented a transition: %s", output.String())
+	header, body, _ := strings.Cut(output.String(), "\n")
+	if !strings.HasPrefix(header, "→ ") || strings.Count(body, "→") != 2 {
+		t.Fatalf("unexpected preview or transition: %s", output.String())
+	}
+}
+
+func TestDeletePreviewAndCommittedFailureAreDistinct(t *testing.T) {
+	var output bytes.Buffer
+	const subject = "staff@example.invalid"
+	report := deleteReport{Source: "freshservice", ID: "SR-7", Plan: &planner.Plan{Subject: subject}}
+	if err := writeDeletion(&output, false, report); err != nil {
+		t.Fatal(err)
+	}
+	if text := output.String(); !strings.HasPrefix(text, "→ ") || !strings.Contains(text, "would delete freshservice/SR-7") || !strings.Contains(text, "No membership changes") || strings.Contains(text, "✓") {
+		t.Fatalf("unprocessed preview: %s", text)
+	}
+	output.Reset()
+	report.Plan = nil
+	report.Deleted = true
+	report.Result = &reconcile.Result{Subject: subject, Error: "directory unavailable"}
+	if err := writeDeletion(&output, false, report); err != nil {
+		t.Fatal(err)
+	}
+	if text := output.String(); !strings.HasPrefix(text, "✓ Deleted freshservice/SR-7\n✗ "+subject) || !strings.Contains(text, "directory unavailable") {
+		t.Fatalf("committed deletion and failed cleanup: %s", text)
 	}
 }
 
