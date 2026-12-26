@@ -45,7 +45,7 @@ func newRootCommand() (*cobra.Command, *commandOutput) {
 	command.PersistentPreRunE = func(cmd *cobra.Command, _ []string) error {
 		return output.start(cmd)
 	}
-	command.SetVersionTemplate(fmt.Sprintf("metabasis %s (commit %s, built %s)\n", version, commit, date))
+	command.SetVersionTemplate("{{.Name}} {{.Version}}\n")
 	command.PersistentFlags().Bool("no-progress", false, "Disable terminal progress")
 	command.PersistentFlags().StringArrayVar(
 		&c.configPaths,
@@ -81,12 +81,12 @@ func (c *cli) validateCommand() *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(command *cobra.Command, _ []string) error {
 			if _, err := c.loadConfig(command); err != nil {
-				return fmt.Errorf("validate configuration: %w", err)
+				return err
 			}
 			if jsonOutput {
 				return writeJSON(command.OutOrStdout(), map[string]bool{"valid": true})
 			}
-			_, err := fmt.Fprintln(command.OutOrStdout(), newTextStyle(command.OutOrStdout()).paint("✓ Configuration is valid.", color.FgHiGreen))
+			_, err := fmt.Fprintln(command.OutOrStdout(), newTextStyle(command.OutOrStdout()).result("✓", color.FgHiGreen, "Configuration"), "valid")
 			return err
 		},
 	}
@@ -123,8 +123,8 @@ func (c *cli) planCommand() *cobra.Command {
 			}
 			plan, planErr := application.Reconciler.PlanEvent(command.Context(), event)
 			c.output.stop()
-			writeErr := writePlan(command.OutOrStdout(), jsonOutput, plan, planErr)
-			c.output.reportError = planErr != nil && writeErr == nil
+			writeErr := writePlan(command.OutOrStdout(), jsonOutput, event, plan, planErr)
+			c.output.reportError = jsonOutput && planErr != nil && writeErr == nil
 			application.Close()
 			return errors.Join(planErr, writeErr)
 		},
@@ -225,8 +225,8 @@ func runService(
 }
 
 func (c *cli) intentsCommand() *cobra.Command {
-	command := &cobra.Command{Use: "intents", Short: "Inspect accepted intents", Args: cobra.NoArgs}
-	command.AddCommand(c.intentsListCommand(), c.intentsShowCommand())
+	command := &cobra.Command{Use: "intents", Short: "Inspect or delete accepted intents", Args: cobra.NoArgs}
+	command.AddCommand(c.intentsListCommand(), c.intentsShowCommand(), c.intentsDeleteCommand())
 	return command
 }
 
@@ -237,7 +237,7 @@ func (c *cli) intentsListCommand() *cobra.Command {
 		Short: "List accepted intents",
 		Args:  cobra.NoArgs,
 		RunE: func(command *cobra.Command, _ []string) error {
-			application, err := c.buildOperationalApp(command)
+			application, err := c.buildOperationalApp(command, false)
 			if err != nil {
 				return err
 			}
@@ -260,7 +260,7 @@ func (c *cli) intentsShowCommand() *cobra.Command {
 		Short: "Show one accepted intent and its subject reconciliation state",
 		Args:  cobra.ExactArgs(2),
 		RunE: func(command *cobra.Command, args []string) error {
-			application, err := c.buildOperationalApp(command)
+			application, err := c.buildOperationalApp(command, false)
 			if err != nil {
 				return err
 			}
@@ -280,11 +280,46 @@ func (c *cli) intentsShowCommand() *cobra.Command {
 	return command
 }
 
+func (c *cli) intentsDeleteCommand() *cobra.Command {
+	var dryRun, jsonOutput bool
+	command := &cobra.Command{
+		Use:   "delete <source> <id>",
+		Short: "Delete one intent and reconcile its subject against the remaining policy",
+		Args:  cobra.ExactArgs(2),
+		RunE: func(command *cobra.Command, args []string) error {
+			application, err := c.buildOperationalApp(command, !dryRun)
+			if err != nil {
+				return err
+			}
+			defer application.Close()
+			ctx, out := command.Context(), command.OutOrStdout()
+			source, id := args[0], args[1]
+			report := deleteReport{Source: source, ID: id}
+			if dryRun {
+				plan, err := application.Reconciler.PlanDeletion(ctx, source, id)
+				if err != nil {
+					return err
+				}
+				report.Plan = &plan
+			} else {
+				result, deleteErr := application.Reconciler.DeleteIntent(ctx, source, id)
+				if result.Subject == "" {
+					return deleteErr
+				}
+				report.Deleted, report.Result, err = true, &result, deleteErr
+			}
+			c.output.stop()
+			return errors.Join(err, writeDeletion(out, jsonOutput, report))
+		},
+	}
+	command.Flags().BoolVar(&dryRun, "dry-run", false, "Preview membership changes without deleting or writing to Entra")
+	command.Flags().BoolVar(&jsonOutput, "json", false, "Write one JSON report")
+	return command
+}
+
 func (c *cli) applyCommand() *cobra.Command {
 	var subject string
-	var all bool
-	var includeUnchanged bool
-	var jsonOutput bool
+	var all, verbose, jsonOutput bool
 	command := &cobra.Command{
 		Use:   "apply",
 		Short: "Reconcile one subject or all accepted subjects now",
@@ -293,18 +328,20 @@ func (c *cli) applyCommand() *cobra.Command {
 			if (strings.TrimSpace(subject) == "") == !all {
 				return fmt.Errorf("set exactly one of --subject or --all")
 			}
-			application, err := c.buildOperationalApp(command)
+			application, err := c.buildOperationalApp(command, true)
 			if err != nil {
 				return err
 			}
 			defer application.Close()
 			// Human reports stream each subject as it finishes; JSON is one
 			// document at the end.
+			var streamErr error
 			finished := func(result reconcile.Result) error {
 				if jsonOutput {
 					return nil
 				}
-				return c.output.subjectDone(command.OutOrStdout(), result, includeUnchanged || !all)
+				streamErr = c.output.subjectDone(command.OutOrStdout(), result, !all || verbose)
+				return streamErr
 			}
 			var results []reconcile.Result
 			if all {
@@ -317,24 +354,30 @@ func (c *cli) applyCommand() *cobra.Command {
 				err = errors.Join(err, finished(result))
 			}
 			c.output.stop()
-			writeErr := writeApplyReport(command.OutOrStdout(), jsonOutput, includeUnchanged || !all, results, err)
+			if streamErr != nil {
+				return err
+			}
+			var writeErr error
+			if all || jsonOutput {
+				writeErr = writeApplyReport(command.OutOrStdout(), jsonOutput, results, err)
+			}
 			c.output.reportError = err != nil && writeErr == nil
 			return errors.Join(err, writeErr)
 		},
 	}
 	command.Flags().StringVar(&subject, "subject", "", "subject to reconcile")
 	command.Flags().BoolVar(&all, "all", false, "Reconcile all accepted subjects")
-	command.Flags().BoolVar(&includeUnchanged, "include-unchanged", false, "Include unchanged subjects in the human report")
+	command.Flags().BoolVarP(&verbose, "verbose", "v", false, "Show unchanged subjects in the report")
 	command.Flags().BoolVar(&jsonOutput, "json", false, "Write one JSON report")
 	return command
 }
 
-func (c *cli) buildOperationalApp(command *cobra.Command) (*app.App, error) {
+func (c *cli) buildOperationalApp(command *cobra.Command, migrate bool) (*app.App, error) {
 	cfg, err := c.loadConfig(command)
 	if err != nil {
 		return nil, err
 	}
-	application, err := app.Build(command.Context(), cfg, command.Name() == "apply", nil, c.output.logger)
+	application, err := app.Build(command.Context(), cfg, migrate, nil, c.output.logger)
 	if err != nil {
 		return nil, fmt.Errorf("start service: %w", err)
 	}
@@ -367,15 +410,20 @@ func newSchemaCommand() *cobra.Command {
 }
 
 func newVersionCommand() *cobra.Command {
-	return &cobra.Command{
-		Use:   "version",
-		Short: "Show version information",
-		Args:  cobra.NoArgs,
+	var jsonOutput bool
+	command := &cobra.Command{
+		Use: "version", Short: "Print build information", Args: cobra.NoArgs,
 		RunE: func(command *cobra.Command, _ []string) error {
-			_, err := fmt.Fprintf(command.OutOrStdout(), "metabasis %s (commit %s, built %s)\n", version, commit, date)
+			out := command.OutOrStdout()
+			if jsonOutput {
+				return json.NewEncoder(out).Encode(map[string]string{"version": version, "commit": commit, "date": date})
+			}
+			_, err := fmt.Fprintf(out, "metabasis %s (commit %s, built %s)\n", version, commit, date)
 			return err
 		},
 	}
+	command.Flags().BoolVar(&jsonOutput, "json", false, "Write one JSON report")
+	return command
 }
 
 func readEvent(path string) (intent.Intent, error) {
@@ -410,7 +458,7 @@ func soleWebhookSource(cfg *config.Config) (string, error) {
 func (c *cli) loadConfig(command *cobra.Command) (*config.Config, error) {
 	cfg, err := config.Load(c.configPaths...)
 	if err != nil {
-		return nil, fmt.Errorf("load configuration: %w", err)
+		return nil, fmt.Errorf("config: %w", err)
 	}
 	if c.output.daemon && !c.output.explicitLevel {
 		c.output.threshold.Set(cfg.ParsedLevel)

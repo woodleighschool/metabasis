@@ -17,7 +17,7 @@ func TestValidateWritesOneJSONReport(t *testing.T) {
 	command.SetErr(&diagnostics)
 	command.SetArgs([]string{"validate", "--config", path, "--json"})
 	executed, err := command.ExecuteC()
-	output.finish(executed, err)
+	err = output.finish(executed, err)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,7 +43,7 @@ func TestValidateDefaultsToConfigInCurrentDirectory(t *testing.T) {
 	if err := command.Execute(); err != nil {
 		t.Fatalf("Execute() error = %v", err)
 	}
-	if got, want := output.String(), "✓ Configuration is valid.\n"; got != want {
+	if got, want := output.String(), "✓ Configuration: valid\n"; got != want {
 		t.Errorf("output = %q, want %q", got, want)
 	}
 }
@@ -61,7 +61,7 @@ func TestValidateAcceptsOrderedConfigurationFiles(t *testing.T) {
 	if err := command.Execute(); err != nil {
 		t.Fatalf("Execute() error = %v", err)
 	}
-	if got, want := output.String(), "✓ Configuration is valid.\n"; got != want {
+	if got, want := output.String(), "✓ Configuration: valid\n"; got != want {
 		t.Errorf("output = %q, want %q", got, want)
 	}
 }

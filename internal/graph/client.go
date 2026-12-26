@@ -4,13 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"slices"
-	"sort"
 	"strings"
+	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
@@ -23,7 +24,10 @@ import (
 const (
 	defaultBaseURL         = "https://graph.microsoft.com/v1.0"
 	checkMemberGroupsLimit = 20
+	requestTimeout         = 30 * time.Second
 )
+
+var errResourceNotFound = errors.New("HTTP 404 Not Found")
 
 var graphScopes = []string{"https://graph.microsoft.com/.default"}
 
@@ -56,31 +60,46 @@ func NewClient(connection config.Connection) (*Client, error) {
 	return &Client{baseURL: baseURL, httpClient: http.DefaultClient, credential: credential}, nil
 }
 
-// Resolve fetches one Entra user and its configured group aliases.
-func (c *Client) Resolve(
-	ctx context.Context,
-	subject string,
-	groupAliases map[string][]string,
-) (domain.User, error) {
+// Resolve looks up an Entra user by UPN or object ID.
+func (c *Client) Resolve(ctx context.Context, subject string) (domain.User, error) {
 	var response struct {
 		ID                string `json:"id"`
+		AccountEnabled    *bool  `json:"accountEnabled"`
 		UserPrincipalName string `json:"userPrincipalName"`
 		MailNickname      string `json:"mailNickname"`
 		DisplayName       string `json:"displayName"`
 	}
 	endpoint := c.baseURL + "/users/" + url.PathEscape(subject)
-	query := url.Values{"$select": {"id,userPrincipalName,mailNickname,displayName"}}
+	query := url.Values{"$select": {"id,userPrincipalName,mailNickname,displayName,accountEnabled"}}
 	if err := c.request(ctx, http.MethodGet, endpoint+"?"+query.Encode(), nil, &response); err != nil {
+		if errors.Is(err, errResourceNotFound) {
+			return domain.User{}, nil
+		}
 		return domain.User{}, fmt.Errorf("resolve Entra user %q: %w", subject, err)
 	}
 	if response.ID == "" {
 		return domain.User{}, fmt.Errorf("resolve Entra user %q: Graph returned no ID", subject)
 	}
 
+	if response.AccountEnabled == nil {
+		return domain.User{}, fmt.Errorf("resolve Entra user %q: Graph omitted accountEnabled", subject)
+	}
+	return domain.User{
+		Present:           true,
+		Disabled:          !*response.AccountEnabled,
+		ID:                strings.ToLower(response.ID),
+		MailNickname:      response.MailNickname,
+		UserPrincipalName: response.UserPrincipalName,
+		DisplayName:       response.DisplayName,
+	}, nil
+}
+
+// Groups returns the configured aliases the user belongs to.
+func (c *Client) Groups(ctx context.Context, id string, groupAliases map[string][]string) ([]string, error) {
 	groupIDs, aliasesByID := prepareGroupAliases(groupAliases)
-	memberships, err := c.checkMemberGroups(ctx, response.ID, groupIDs)
+	memberships, err := c.checkMemberGroups(ctx, id, groupIDs)
 	if err != nil {
-		return domain.User{}, err
+		return nil, err
 	}
 	groups := make(map[string]struct{})
 	for _, groupID := range memberships {
@@ -88,14 +107,7 @@ func (c *Client) Resolve(
 			groups[alias] = struct{}{}
 		}
 	}
-	return domain.User{
-		Present:           true,
-		ID:                response.ID,
-		MailNickname:      response.MailNickname,
-		UserPrincipalName: response.UserPrincipalName,
-		DisplayName:       response.DisplayName,
-		Groups:            sortedSet(groups),
-	}, nil
+	return sortedSet(groups), nil
 }
 
 // AddGroupMember adds a user to a group.
@@ -119,22 +131,33 @@ func (c *Client) RemoveGroupMember(ctx context.Context, groupID, userID string) 
 
 func (c *Client) checkMemberGroups(ctx context.Context, userID string, groupIDs []string) ([]string, error) {
 	var memberships []string
-	for start := 0; start < len(groupIDs); start += checkMemberGroupsLimit {
-		end := min(start+checkMemberGroupsLimit, len(groupIDs))
+	for batch := range slices.Chunk(groupIDs, checkMemberGroupsLimit) {
 		var response struct {
 			Value []string `json:"value"`
 		}
 		endpoint := c.baseURL + "/users/" + url.PathEscape(userID) + "/checkMemberGroups"
-		if err := c.request(ctx, http.MethodPost, endpoint, map[string][]string{"groupIds": groupIDs[start:end]}, &response); err != nil {
+		if err := c.request(ctx, http.MethodPost, endpoint, map[string][]string{"groupIds": batch}, &response); err != nil {
 			return nil, fmt.Errorf("check Entra group memberships: %w", err)
 		}
-		memberships = append(memberships, response.Value...)
+		if response.Value == nil {
+			return nil, errors.New("check Entra group memberships: Graph returned no collection")
+		}
+		for _, id := range response.Value {
+			id = strings.ToLower(id)
+			if !slices.Contains(batch, id) {
+				return nil, errors.New("check Entra group memberships: Graph returned an unrequested group")
+			}
+			memberships = append(memberships, id)
+		}
 	}
-	sort.Strings(memberships)
 	return memberships, nil
 }
 
 func (c *Client) request(ctx context.Context, method, endpoint string, body any, response any) error {
+	// Authentication and the request share a deadline while the caller
+	// holds the subject lock.
+	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
+	defer cancel()
 	var reader io.Reader
 	if body != nil {
 		encoded, err := json.Marshal(body)
@@ -149,7 +172,13 @@ func (c *Client) request(ctx context.Context, method, endpoint string, body any,
 	}
 	token, err := c.credential.GetToken(ctx, policy.TokenRequestOptions{Scopes: graphScopes})
 	if err != nil {
-		return fmt.Errorf("authenticate Graph request: %w", err)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if authErr, ok := errors.AsType[*azidentity.AuthenticationFailedError](err); ok && authErr.RawResponse != nil {
+			return fmt.Errorf("authenticate Graph request: Entra HTTP %d", authErr.RawResponse.StatusCode)
+		}
+		return errors.New("authenticate Graph request: failed to acquire an access token")
 	}
 	request.Header.Set("Authorization", "Bearer "+token.Token)
 	if body != nil {
@@ -160,13 +189,27 @@ func (c *Client) request(ctx context.Context, method, endpoint string, body any,
 		return fmt.Errorf("send Graph request: %w", err)
 	}
 	defer func() { _ = httpResponse.Body.Close() }()
-	if httpResponse.StatusCode < 200 || httpResponse.StatusCode >= 300 {
-		message, _ := io.ReadAll(io.LimitReader(httpResponse.Body, 4096))
-		return fmt.Errorf("graph returned %s: %s", httpResponse.Status, strings.TrimSpace(string(message)))
+	// A proxy or a misconfigured endpoint can also return 404.
+	if httpResponse.StatusCode == http.StatusNotFound {
+		var failure struct {
+			Error struct{ Code string }
+		}
+		if err := json.NewDecoder(io.LimitReader(httpResponse.Body, 8192)).Decode(&failure); err == nil {
+			switch failure.Error.Code {
+			case "Request_ResourceNotFound", "ResourceNotFound":
+				return errResourceNotFound
+			}
+		}
 	}
-	if response == nil || httpResponse.StatusCode == http.StatusNoContent {
+	if httpResponse.StatusCode < 200 || httpResponse.StatusCode >= 300 {
+		return fmt.Errorf("HTTP %d %s", httpResponse.StatusCode, http.StatusText(httpResponse.StatusCode))
+	}
+	if response == nil {
 		_, _ = io.Copy(io.Discard, httpResponse.Body)
 		return nil
+	}
+	if httpResponse.StatusCode != http.StatusOK {
+		return fmt.Errorf("expected Graph data, received HTTP %d", httpResponse.StatusCode)
 	}
 	if err := json.NewDecoder(httpResponse.Body).Decode(response); err != nil {
 		return fmt.Errorf("decode Graph response: %w", err)
@@ -178,16 +221,17 @@ func prepareGroupAliases(groupAliases map[string][]string) ([]string, map[string
 	aliasesByID := make(map[string][]string)
 	for alias, groupIDs := range groupAliases {
 		for _, groupID := range groupIDs {
-			aliasesByID[groupID] = append(aliasesByID[groupID], alias)
+			id := strings.ToLower(groupID)
+			aliasesByID[id] = append(aliasesByID[id], alias)
 		}
 	}
 	groupIDs := make([]string, 0, len(aliasesByID))
 	for groupID, aliases := range aliasesByID {
-		sort.Strings(aliases)
+		slices.Sort(aliases)
 		aliasesByID[groupID] = slices.Compact(aliases)
 		groupIDs = append(groupIDs, groupID)
 	}
-	sort.Strings(groupIDs)
+	slices.Sort(groupIDs)
 	return groupIDs, aliasesByID
 }
 
@@ -196,6 +240,6 @@ func sortedSet(values map[string]struct{}) []string {
 	for value := range values {
 		result = append(result, value)
 	}
-	sort.Strings(result)
+	slices.Sort(result)
 	return result
 }

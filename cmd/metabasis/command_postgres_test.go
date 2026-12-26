@@ -17,7 +17,7 @@ import (
 	"github.com/woodleighschool/metabasis/internal/testutil/testdb"
 )
 
-func TestIntentsListAndShowCommands(t *testing.T) {
+func TestInspectAndDeleteUnprocessedIntent(t *testing.T) {
 	t.Parallel()
 	databaseURL := testdb.Create(t, testDatabaseURL(t))
 	configPath := writeCommandConfig(t, t.TempDir(), "config.yaml", fmt.Sprintf(`version: 2
@@ -100,6 +100,39 @@ rules:
 		!strings.Contains(output, `"subject":"student@example.com"`) {
 		t.Errorf("intents show output = %q", output)
 	}
+	for _, dryRun := range []bool{true, false} {
+		command, _ := newRootCommand()
+		args := []string{"intents", "delete", "freshservice", "SR-1", "--config", configPath, "--json"}
+		if dryRun {
+			args = append(args, "--dry-run")
+		}
+		command.SetArgs(args)
+		var output bytes.Buffer
+		command.SetOut(&output)
+		if err := command.ExecuteContext(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		var report deleteReport
+		if err := json.Unmarshal(output.Bytes(), &report); err != nil {
+			t.Fatal(err)
+		}
+		if report.Deleted == dryRun || report.ID != "SR-1" || (dryRun && (report.Plan == nil || report.Plan.State != "")) ||
+			(!dryRun && (report.Result == nil || report.Result.Subject != "student@example.com")) {
+			t.Fatalf("delete report = %s", output.String())
+		}
+	}
+	store, err := store.Open(t.Context(), cfg.Database, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if intents, err := store.ListAllIntents(t.Context()); err != nil || len(intents) != 0 {
+		t.Fatalf("remaining intents = %v, error = %v", intents, err)
+	}
+	if _, err := store.GetIntent(t.Context(), "freshservice", "SR-1"); err == nil || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("deleted intent lookup = %v", err)
+	}
+
 }
 
 func testDatabaseURL(t *testing.T) string {

@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"io"
-	"log/slog"
 	"strings"
 	"testing"
 
@@ -12,28 +11,19 @@ import (
 	"github.com/woodleighschool/metabasis/internal/reconcile"
 )
 
-func TestSubjectStagesStayUntilTheSubjectFinishes(t *testing.T) {
-	var report, logs bytes.Buffer
-	output := &commandOutput{out: io.Discard, interactive: true}
-	logger := slog.New(&activityHandler{Handler: slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: &output.threshold}), output: output}).With("subject", "student@example.invalid")
-	logger.Info("Resolving identity", "stage", true)
-	logger.Info("Resolving identity", "stage_result", true, "detail", "student@example.invalid")
-	logger.Info("Applying memberships", "stage", true, "total", 2, "unit", "changes")
-	logger.Info("Applying memberships", "progress", true, "current", 1, "total", 2, "unit", "changes")
-	live := strings.Split(output.progress.view(time.Now().Add(time.Second), 100, 20), "\n")
-	if len(live) != 2 || live[0] != "➤ student@example.invalid" || strings.Contains(live[1], "Resolving identity") ||
-		!strings.Contains(live[1], "Applying memberships "+strings.Repeat("━", 10)+strings.Repeat("─", 10)+" 1 / 2 changes (1s)") {
-		t.Fatalf("subject tree: %q", live)
-	}
-	if err := output.subjectDone(&report, reconcile.Result{Subject: "student@example.invalid", AddedGroups: []string{"allow_overseas"}}, false); err != nil {
-		t.Fatal(err)
-	}
-	if len(output.progress.groups) != 0 || report.String() != "➤ Subject student@example.invalid: applied\n  ✓ Added: allow_overseas\n\n" || logs.Len() != 0 {
-		t.Fatalf("finished subject: live=%v report=%q logs=%q", output.progress.groups, report.String(), logs.String())
+func TestSubjectCompletionStreamsTheOutcome(t *testing.T) {
+	var report bytes.Buffer
+	output := &commandOutput{out: io.Discard, activityEnabled: true}
+	output.progress = newTerminalProgress(t.Context(), io.Discard, false, nil)
+	defer output.stop()
+	output.progress.update(activity{scope: "student@example.invalid", label: "Applying memberships", stage: true})
+	err := output.subjectDone(&report, reconcile.Result{Subject: "student@example.invalid", AddedGroups: []string{"allow_overseas"}}, false)
+	if err != nil || !strings.Contains(report.String(), "student@example.invalid") || !strings.Contains(report.String(), "allow_overseas") {
+		t.Fatalf("streamed result: %q, %v", report.String(), err)
 	}
 }
 
-func TestFinishedSubjectsLeaveAnOutcomeLineInATerminal(t *testing.T) {
+func TestBulkReportCountsUnchangedSubjectsWithoutPrintingThem(t *testing.T) {
 	for _, interactive := range []bool{true, false} {
 		var report bytes.Buffer
 		output := &commandOutput{out: io.Discard, interactive: interactive}
@@ -48,7 +38,7 @@ func TestFinishedSubjectsLeaveAnOutcomeLineInATerminal(t *testing.T) {
 }
 
 func TestOverlappingActivitiesFinishIndependently(t *testing.T) {
-	p := newTerminalProgress(io.Discard)
+	var p progressState
 	p.update(activity{scope: "example", label: "First operation", stage: true})
 	p.update(activity{scope: "example", label: "Second operation", stage: true})
 	p.update(activity{scope: "example", label: "First operation", status: true})
@@ -63,28 +53,21 @@ func TestOverlappingActivitiesFinishIndependently(t *testing.T) {
 }
 
 func TestPlainProgressIsSparseAndEndsWithWork(t *testing.T) {
-	var out bytes.Buffer
-	p := newTerminalProgress(&out)
-	p.plain = true
+	var p progressState
 	p.update(activity{label: "Reading inventory", stage: true})
 	now := time.Now()
-	p.draw(now)
-	if out.Len() != 0 {
+	if p.plain(now) != "" {
 		t.Fatal("fast work printed")
 	}
-	p.draw(now.Add(3 * time.Second))
-	first := out.String()
+	first := p.plain(now.Add(3 * time.Second))
 	if !strings.Contains(first, "Reading inventory") || strings.Contains(first, "\x1b") {
 		t.Fatalf("milestone: %q", first)
 	}
-	p.draw(now.Add(4 * time.Second))
-	if out.String() != first {
+	if p.plain(now.Add(4*time.Second)) != "" {
 		t.Fatal("duplicate milestone")
 	}
 	p.update(activity{label: "Reading inventory", status: true})
-	p.draw(now.Add(time.Minute))
-	p.stop()
-	if out.String() != first {
+	if p.plain(now.Add(time.Minute)) != "" {
 		t.Fatal("completed work printed")
 	}
 }

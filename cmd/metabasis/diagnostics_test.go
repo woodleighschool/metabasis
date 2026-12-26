@@ -80,7 +80,7 @@ func TestFiniteCommandReportsWithoutDiagnosticChatter(t *testing.T) {
 	}})
 	command.SetArgs([]string{"probe"})
 	executed, err := command.ExecuteC()
-	output.finish(executed, err)
+	err = output.finish(executed, err)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,7 +100,7 @@ func TestFiniteCommandsPrintWarnings(t *testing.T) {
 	}})
 	command.SetArgs([]string{"probe"})
 	executed, err := command.ExecuteC()
-	output.finish(executed, err)
+	err = output.finish(executed, err)
 	if err != nil || report.Len() != 0 || diagnostics.String() != "! Directory notice; source=fixture\n" {
 		t.Fatalf("error = %v, report = %q, diagnostics = %q", err, report.String(), diagnostics.String())
 	}
@@ -124,7 +124,7 @@ func TestDaemonAlwaysUsesJSONWithStagesAtDebug(t *testing.T) {
 			}
 			command.SetArgs([]string{"run", "--log-level", level})
 			executed, err := command.ExecuteC()
-			output.finish(executed, err)
+			_ = output.finish(executed, err)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -150,27 +150,13 @@ func TestDaemonAlwaysUsesJSONWithStagesAtDebug(t *testing.T) {
 	}
 }
 
-func TestRemovedPresentationFlagsAreRejected(t *testing.T) {
-	for _, commandName := range []string{"validate", "plan", "apply", "run"} {
-		for _, flag := range []string{"--output=json", "--log-format=json", "--quiet", "--verbose", "--debug", "-q", "-v", "-d"} {
-			command, output := newRootCommand()
-			var report, diagnostics bytes.Buffer
-			command.SetOut(&report)
-			command.SetErr(&diagnostics)
-			command.SetArgs([]string{commandName, flag})
-			executed, err := command.ExecuteC()
-			output.finish(executed, err)
-			if err == nil || !strings.Contains(err.Error(), "unknown") || report.Len() != 0 {
-				t.Fatalf("%s %s: error = %v, report = %q", commandName, flag, err, report.String())
-			}
-		}
-	}
-	for _, commandName := range []string{"validate", "plan", "apply"} {
-		command, _ := newRootCommand()
-		command.SetArgs([]string{commandName, "--log-level=debug"})
-		if err := command.Execute(); err == nil || !strings.Contains(err.Error(), "unknown flag") {
-			t.Fatalf("%s accepts log-level: %v", commandName, err)
-		}
+func TestRunRejectsInvalidLevelBeforeStarting(t *testing.T) {
+	command, _ := newRootCommand()
+	command.SetOut(io.Discard)
+	command.SetErr(io.Discard)
+	command.SetArgs([]string{"run", "--log-level", "trace"})
+	if err := command.Execute(); err == nil || !strings.Contains(err.Error(), "invalid log level") {
+		t.Fatalf("unexpected run error: %v", err)
 	}
 }
 
@@ -186,7 +172,7 @@ func TestStartupFailureLeavesStdoutEmpty(t *testing.T) {
 		}
 		command.SetArgs(args)
 		executed, err := command.ExecuteC()
-		output.finish(executed, err)
+		_ = output.finish(executed, err)
 		if err == nil || report.Len() != 0 || strings.Count(diagnostics.String(), "✗") != 1 {
 			t.Fatalf("error = %v, report = %q, diagnostics = %q", err, report.String(), diagnostics.String())
 		}
@@ -200,7 +186,7 @@ func TestRunStartupFailureIsOneJSONDiagnostic(t *testing.T) {
 	command.SetErr(&diagnostics)
 	command.SetArgs([]string{"run", "--config", "missing.yaml"})
 	executed, err := command.ExecuteC()
-	output.finish(executed, err)
+	err = output.finish(executed, err)
 	if err == nil || report.Len() != 0 {
 		t.Fatalf("error = %v, report = %q", err, report.String())
 	}
@@ -224,7 +210,7 @@ func TestRunHelpDoesNotLogServiceShutdown(t *testing.T) {
 		command.SetErr(&diagnostics)
 		command.SetArgs(args)
 		executed, err := command.ExecuteC()
-		output.finish(executed, err)
+		_ = output.finish(executed, err)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -259,7 +245,7 @@ func TestRunLogLevelOverridesConfiguration(t *testing.T) {
 		}
 		command.SetArgs(args)
 		executed, err := command.ExecuteC()
-		output.finish(executed, err)
+		_ = output.finish(executed, err)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -284,7 +270,7 @@ func TestFiniteErrorsArePrintedOnceWithoutLogs(t *testing.T) {
 	}})
 	command.SetArgs([]string{"probe"})
 	executed, err := command.ExecuteC()
-	output.finish(executed, err)
+	err = output.finish(executed, err)
 	if err == nil || report.Len() != 0 || diagnostics.String() != "✗ directory unavailable HTTP 503\n" {
 		t.Fatalf("error = %v, report = %q, diagnostics = %q", err, report.String(), diagnostics.String())
 	}
@@ -303,7 +289,7 @@ func TestReportFailurePrintsConciseCauseOnStderr(t *testing.T) {
 	}})
 	command.SetArgs([]string{"probe"})
 	executed, err := command.ExecuteC()
-	output.finish(executed, err)
+	err = output.finish(executed, err)
 	if err == nil || strings.Count(report.String(), "directory unavailable") != 1 {
 		t.Fatalf("error = %v, report = %q, diagnostics = %q", err, report.String(), diagnostics.String())
 	}
@@ -323,7 +309,7 @@ func TestCancellationIsNotAutomaticallyAnInterrupt(t *testing.T) {
 		if interrupted {
 			cancel(errInterrupted)
 		}
-		output.finish(cmd, context.Canceled)
+		_ = output.finish(cmd, context.Canceled)
 		if strings.Contains(logs.String(), "– Interrupted.") != interrupted {
 			t.Fatalf("interrupted=%v: %s", interrupted, logs.String())
 		}

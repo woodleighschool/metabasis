@@ -1,10 +1,13 @@
 package reconcile
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -18,7 +21,8 @@ import (
 
 // Directory is the consumer-owned boundary for Entra identity and membership operations.
 type Directory interface {
-	Resolve(context.Context, string, map[string][]string) (domain.User, error)
+	Resolve(context.Context, string) (domain.User, error)
+	Groups(context.Context, string, map[string][]string) ([]string, error)
 	AddGroupMember(context.Context, string, string) error
 	RemoveGroupMember(context.Context, string, string) error
 }
@@ -64,7 +68,7 @@ func New(cfg *config.Config, intentStore *store.Store, directory Directory, reco
 	return &Service{logger: logger, config: cfg, store: intentStore, directory: directory, metrics: recorder, now: time.Now}, nil
 }
 
-// ReconcileAll reconciles every subject with an accepted intent.
+// ReconcileAll includes pending settlements.
 func (s *Service) ReconcileAll(ctx context.Context) ([]Result, error) {
 	done := s.stage(ctx, "Loading accepted subjects")
 	subjects, err := s.store.ListSubjects(ctx)
@@ -119,19 +123,30 @@ func (s *Service) ReconcileSubject(ctx context.Context, subject string) (result 
 	nextTransition = nextTransitionAt(intents, started)
 	done(nil, "detail", count(len(intents), "intent"))
 	done = s.stage(ctx, "Resolving identity", "subject", subject)
-	user, err := s.directory.Resolve(ctx, subject, s.config.Identity.Groups)
+	user, related, err := s.resolve(ctx, subjectSession, state, intents)
 	if err != nil {
 		return result, s.recordFailure(ctx, subjectSession, state, started, nextTransition, err)
 	}
 	done(nil, "detail", user.UserPrincipalName)
 	done = s.stage(ctx, "Planning memberships", "subject", subject)
-	plan, err := planner.Build(s.config, user, intents, started)
+	// A transition can pass while Graph or another alias holds up the read.
+	started = s.now().UTC()
+	nextTransition = nextTransitionAt(intents, started)
+	plan, err := planner.Build(s.config, user, planner.Subject{
+		Name: subject, Intents: append(intents, related...), SettlementPending: state.ManagedIdentity != "",
+	}, started)
 	if err != nil {
 		return result, s.recordFailure(ctx, subjectSession, state, started, nextTransition, err)
 	}
 	result.Plan = &plan
 	total := len(plan.AddGroups) + len(plan.RemoveGroups)
 	done(nil, "detail", fmt.Sprintf("add %d, remove %d", len(plan.AddGroups), len(plan.RemoveGroups)))
+	if user.Present && state.ManagedIdentity != user.ID && (total > 0 || state.ManagedIdentity != "" || nextTransition != nil && plan.Rule != "") {
+		state.ManagedIdentity = user.ID
+		if err := subjectSession.BindIdentity(ctx, user.ID, started); err != nil {
+			return result, s.recordFailure(ctx, subjectSession, state, started, nextTransition, err)
+		}
+	}
 	done = s.stage(ctx, "Applying memberships", "subject", subject, "total", total, "unit", "changes")
 	for _, alias := range result.Plan.AddGroups {
 		if err := s.directory.AddGroupMember(ctx, s.config.Identity.Groups[alias][0], user.ID); err != nil {
@@ -153,43 +168,122 @@ func (s *Service) ReconcileSubject(ctx context.Context, subject string) (result 
 	}
 	done(nil)
 	done = s.stage(ctx, "Saving reconciliation state", "subject", subject)
-	if err := subjectSession.RecordSuccess(ctx, started, result.Plan.NextTransition); err != nil {
+	// Each alias schedules its own transitions. A skipped settlement still
+	// needs the original ID if an operator retries after restoring the account.
+	if nextTransition == nil && plan.SkipReason == "" {
+		state.ManagedIdentity = ""
+	}
+	if err := subjectSession.RecordSuccess(ctx, started, nextTransition, state.ManagedIdentity); err != nil {
 		return result, err
 	}
 	return result, nil
 }
 
-// PlanEvent overlays one canonical event on persisted state without writing either system.
-func (s *Service) PlanEvent(ctx context.Context, event intent.Intent) (result planner.Plan, runErr error) {
-	if err := event.Validate(); err != nil {
-		return planner.Plan{}, err
+func (s *Service) resolve(ctx context.Context, session *store.SubjectSession, state store.State, intents []intent.Intent) (domain.User, []intent.Intent, error) {
+	if len(intents) == 0 && state.ManagedIdentity == "" {
+		return domain.User{}, nil, nil
 	}
-	done := s.stage(ctx, "Loading accepted intents")
-	defer func() { done(runErr) }()
-	intents, err := s.store.ListIntents(ctx, event.Subject)
+	user, err := s.account(ctx, state, intents)
+	if err != nil || !user.Present {
+		return user, nil, err
+	}
+	related, err := session.LockAccount(ctx, user.ID, user.UserPrincipalName)
+	if err != nil {
+		return domain.User{}, nil, err
+	}
+	user.Groups, err = s.directory.Groups(ctx, user.ID, s.config.Identity.Groups)
+	return user, related, err
+}
+
+func (s *Service) account(ctx context.Context, state store.State, intents []intent.Intent) (domain.User, error) {
+	identity := cmp.Or(state.ManagedIdentity, state.Subject)
+	user, err := s.directory.Resolve(ctx, identity)
+	if err != nil || strings.EqualFold(identity, state.Subject) {
+		return user, err
+	}
+	if user.Present && !strings.EqualFold(user.ID, identity) {
+		return domain.User{}, errors.New("resolved account differs from the managed Entra user")
+	}
+	// Settlement always follows the original ID. Only a prospective grant
+	// needs to check whether the name has acquired a different owner.
+	if strings.EqualFold(state.Subject, user.UserPrincipalName) || nextTransitionAt(intents, s.now().UTC()) == nil {
+		return user, nil
+	}
+	current, err := s.directory.Resolve(ctx, state.Subject)
+	if err != nil {
+		return domain.User{}, err
+	}
+	if !current.Present || strings.EqualFold(current.ID, identity) {
+		return user, nil
+	}
+	// A missing account may still need cleanup, but it must not capture
+	// fresh intents after the previous set was deleted or ended.
+	if !user.Present && state.NextTransitionAt == nil && state.LastSuccessAt != nil && state.LastError == "" {
+		return current, nil
+	}
+	return domain.User{}, errors.New("subject now belongs to a different Entra account; correct the outstanding intents and resubmit using the object ID")
+}
+
+// DeleteIntent commits the correction before contacting Graph. A failed
+// reconciliation remains due even if the command exits between these steps.
+func (s *Service) DeleteIntent(ctx context.Context, source, id string) (Result, error) {
+	subject, err := s.store.DeleteIntent(ctx, source, id, s.now().UTC())
+	if err != nil {
+		return Result{}, err
+	}
+	return s.ReconcileSubject(ctx, subject)
+}
+
+// PlanDeletion previews the remaining subject policy without mutating either system.
+func (s *Service) PlanDeletion(ctx context.Context, source, id string) (planner.Plan, error) {
+	accepted, err := s.store.GetIntent(ctx, source, id)
 	if err != nil {
 		return planner.Plan{}, err
 	}
-	replaced := false
-	for index := range intents {
-		if intents[index].Source == event.Source && intents[index].ID == event.ID {
-			intents[index] = event
-			replaced = true
-			break
-		}
+	return s.preview(ctx, accepted, true)
+}
+
+// PlanEvent overlays one canonical event on persisted state without writing either system.
+func (s *Service) PlanEvent(ctx context.Context, event intent.Intent) (planner.Plan, error) {
+	if err := event.Validate(); err != nil {
+		return planner.Plan{}, err
 	}
-	if !replaced {
+	return s.preview(ctx, event, false)
+}
+
+func (s *Service) preview(ctx context.Context, event intent.Intent, remove bool) (result planner.Plan, runErr error) {
+	done := s.stage(ctx, "Loading accepted intents")
+	defer func() { done(runErr) }()
+	subjectSession, err := s.store.LockSubject(ctx, event.Subject)
+	if err != nil {
+		return planner.Plan{}, err
+	}
+	defer func() { runErr = errors.Join(runErr, subjectSession.Close()) }()
+	state, err := subjectSession.GetState(ctx)
+	if err != nil {
+		return planner.Plan{}, err
+	}
+	intents, err := subjectSession.ListIntents(ctx)
+	if err != nil {
+		return planner.Plan{}, err
+	}
+	sameEvent := func(i intent.Intent) bool { return i.Source == event.Source && i.ID == event.ID }
+	intents = slices.DeleteFunc(intents, sameEvent)
+	if !remove {
 		intents = append(intents, event)
 	}
 	done(nil)
 	done = s.stage(ctx, "Resolving identity")
-	user, err := s.directory.Resolve(ctx, event.Subject, s.config.Identity.Groups)
+	user, related, err := s.resolve(ctx, subjectSession, state, intents)
 	if err != nil {
 		return planner.Plan{}, err
 	}
 	done(nil)
 	done = s.stage(ctx, "Planning memberships")
-	return planner.Build(s.config, user, intents, s.now().UTC())
+	intents = append(intents, slices.DeleteFunc(related, sameEvent)...)
+	return planner.Build(s.config, user, planner.Subject{
+		Name: event.Subject, Intents: intents, SettlementPending: state.ManagedIdentity != "",
+	}, s.now().UTC())
 }
 
 // NextWake returns the next persisted phase boundary or retry time.

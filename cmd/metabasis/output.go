@@ -27,6 +27,7 @@ type applyTotals struct {
 	Subjects  int `json:"subjects"`
 	Applied   int `json:"applied"`
 	Unchanged int `json:"unchanged"`
+	Skipped   int `json:"skipped"`
 	Failed    int `json:"failed"`
 	Added     int `json:"added"`
 	Removed   int `json:"removed"`
@@ -38,88 +39,110 @@ type applyReport struct {
 	Error    string             `json:"error,omitempty"`
 }
 
-func writePlan(writer io.Writer, jsonOutput bool, plan planner.Plan, planErr error) error {
-	report := planReport{Plan: &plan}
+func writePlan(writer io.Writer, jsonOutput bool, event intent.Intent, plan planner.Plan, planErr error) error {
 	if planErr != nil {
-		report.Plan = nil
-		report.Error = planErr.Error()
+		if jsonOutput {
+			return writeJSON(writer, planReport{Error: planErr.Error()})
+		}
+		return nil
 	}
+	if jsonOutput {
+		return writeJSON(writer, planReport{Plan: &plan})
+	}
+	return writePlanText(writer, "event preview", event, plan)
+}
+
+type deleteReport struct {
+	Source  string            `json:"source"`
+	ID      string            `json:"id"`
+	Deleted bool              `json:"deleted"`
+	Plan    *planner.Plan     `json:"plan,omitempty"`
+	Result  *reconcile.Result `json:"result,omitempty"`
+}
+
+func writeDeletion(writer io.Writer, jsonOutput bool, report deleteReport) error {
 	if jsonOutput {
 		return writeJSON(writer, report)
 	}
+	name := reportText(report.Source) + "/" + reportText(report.ID)
+	if report.Plan != nil {
+		return writePlanText(writer, "would delete "+name, intent.Intent{}, *report.Plan)
+	}
+	style := newTextStyle(writer)
+	_, err := fmt.Fprintf(writer, "%s Deleted %s\n%s", style.paint("✓", color.FgHiGreen), name, renderSubject(style, *report.Result))
+	return err
+}
+
+func writePlanText(writer io.Writer, title string, event intent.Intent, plan planner.Plan) error {
 	style := newTextStyle(writer)
 	var text strings.Builder
-	if planErr != nil {
-		fmt.Fprintf(&text, "%s %s\n", style.paint("✗ Plan failed:", color.FgHiRed), reportText(planErr.Error()))
+	fmt.Fprintf(&text, "%s %s\n", style.result("✓", color.FgHiGreen, reportText(plan.Subject)), title)
+	if plan.User.UserPrincipalName != "" && plan.User.UserPrincipalName != plan.Subject {
+		fmt.Fprintf(&text, "  Resolved: %s\n", reportText(plan.User.UserPrincipalName))
+	}
+	if plan.User.Disabled {
+		text.WriteString("  Entra account disabled\n")
+	}
+	if plan.Rule != "" {
+		fmt.Fprintf(&text, "  Rule: %s\n", reportText(plan.Rule))
+	}
+	if plan.State != "" {
+		fmt.Fprintf(&text, "  State: %s\n", plan.State)
+	}
+	for _, accepted := range plan.Intents {
+		label := "Intent"
+		if accepted.Source == strings.TrimSpace(event.Source) && accepted.ID == strings.TrimSpace(event.ID) {
+			label = "Event"
+		}
+		fmt.Fprintf(&text, "  %s: %s/%s (%s)\n", label, reportText(accepted.Source), reportText(accepted.ID), accepted.Phase)
+	}
+	if len(plan.PresentGroups)+len(plan.AbsentGroups) == 0 {
+		fmt.Fprintf(&text, "  %s\n", noChangeReason(plan))
 	} else {
-		fmt.Fprintln(&text, style.heading("Plan: "+reportText(plan.Subject)))
-		writePlanContext(&text, plan)
-		if len(plan.Intents) > 0 {
-			fmt.Fprintln(&text, "  Intents:")
-			for _, accepted := range plan.Intents {
-				fmt.Fprintf(&text, "    %s/%s: %s\n", reportText(accepted.Source), reportText(accepted.ID), accepted.Phase)
+		text.WriteString("  Memberships:\n")
+		for _, group := range plan.PresentGroups {
+			state := "already present"
+			if slices.Contains(plan.AddGroups, group) {
+				state = "absent → " + style.paint("present", color.FgHiGreen)
 			}
+			fmt.Fprintf(&text, "    %s: %s\n", reportText(group), state)
 		}
-		if len(plan.PresentGroups)+len(plan.AbsentGroups) > 0 {
-			fmt.Fprintln(&text, "  Membership assertions:")
-			for _, group := range plan.PresentGroups {
-				state := style.paint("present (satisfied)", color.Faint)
-				if !slices.Contains(plan.CurrentGroups, group) {
-					state = style.paint("absent → present (add)", color.FgHiGreen)
-				}
-				fmt.Fprintf(&text, "    %s: %s\n", reportText(group), state)
+		for _, group := range plan.AbsentGroups {
+			state := "already absent"
+			if slices.Contains(plan.RemoveGroups, group) {
+				state = "present → " + style.paint("absent", color.FgRed)
 			}
-			for _, group := range plan.AbsentGroups {
-				state := style.paint("absent (satisfied)", color.Faint)
-				if slices.Contains(plan.CurrentGroups, group) {
-					state = style.paint("present → absent (remove)", color.FgHiRed)
-				}
-				fmt.Fprintf(&text, "    %s: %s\n", reportText(group), state)
-			}
-		} else {
-			fmt.Fprintf(&text, "  %s\n", noChangeReason(plan))
+			fmt.Fprintf(&text, "    %s: %s\n", reportText(group), state)
 		}
-		var preserved []string
-		for _, group := range plan.CurrentGroups {
-			if !slices.Contains(plan.PresentGroups, group) && !slices.Contains(plan.AbsentGroups, group) {
-				preserved = append(preserved, group)
-			}
+	}
+	var preserved []string
+	for _, group := range plan.CurrentGroups {
+		if !slices.Contains(plan.PresentGroups, group) && !slices.Contains(plan.AbsentGroups, group) {
+			preserved = append(preserved, reportText(group))
 		}
-		if len(preserved) > 0 {
-			fmt.Fprintf(&text, "  Other configured memberships preserved: %s\n", reportText(strings.Join(preserved, ", ")))
-		}
-		fmt.Fprintf(&text, "  Next intent boundary: %s\n", reportTime(plan.NextTransition))
-		fmt.Fprintf(&text, "\n%s add %d, remove %d. Event not saved.\n", style.paint("Proposed:", color.Bold), len(plan.AddGroups), len(plan.RemoveGroups))
+	}
+	if len(preserved) > 0 {
+		fmt.Fprintf(&text, "  Preserved: %s\n", strings.Join(preserved, ", "))
+	}
+	if plan.NextTransition != nil {
+		fmt.Fprintf(&text, "  Next transition: %s\n", plan.NextTransition.Format(time.RFC3339))
 	}
 	_, err := io.WriteString(writer, text.String())
 	return err
 }
 
-func writePlanContext(text *strings.Builder, plan planner.Plan) {
-	if plan.User.UserPrincipalName != "" && plan.User.UserPrincipalName != plan.Subject {
-		fmt.Fprintf(text, "  Resolved: %s\n", reportText(plan.User.UserPrincipalName))
-	}
-	rule := plan.Rule
-	if rule == "" {
-		rule = "none (no matching rule)"
-	}
-	state := string(plan.State)
-	if state == "" {
-		state = "none (no accepted intents)"
-	}
-	fmt.Fprintf(text, "  Rule: %s\n  State: %s\n", reportText(rule), reportText(state))
-}
-
 func noChangeReason(plan planner.Plan) string {
 	switch {
-	case len(plan.Intents) == 0:
-		return "No accepted intents; no membership assertions."
+	case plan.SkipReason != "":
+		return reportText(plan.SkipReason)
+	case len(plan.Intents) == 0 && plan.State == "":
+		return "no accepted intents"
 	case plan.Rule == "":
-		return "No matching rule; no membership assertions."
+		return "no matching rule"
 	case len(plan.PresentGroups)+len(plan.AbsentGroups) == 0:
-		return "No membership assertions for this state."
+		return "no assertions for this state"
 	default:
-		return "All membership assertions satisfied."
+		return "all membership assertions satisfied"
 	}
 }
 
@@ -136,10 +159,7 @@ func writeIntents(writer io.Writer, jsonOutput bool, intents []intent.Intent, no
 		return writeJSON(writer, map[string]any{"intents": rows})
 	}
 	if len(intents) == 0 {
-		_, err := fmt.Fprintln(writer, newTextStyle(writer).paint("i", color.Faint)+" No accepted intents.")
-		return err
-	}
-	if _, err := fmt.Fprintln(writer, newTextStyle(writer).heading("Intents")); err != nil {
+		_, err := fmt.Fprintln(writer, "No accepted intents.")
 		return err
 	}
 	table := tabwriter.NewWriter(writer, 0, 4, 2, ' ', 0)
@@ -162,24 +182,26 @@ func writeIntents(writer io.Writer, jsonOutput bool, intents []intent.Intent, no
 
 // writeApplyReport ends an apply: the JSON document, or the totals below the
 // subjects that streamed as they finished.
-func writeApplyReport(writer io.Writer, jsonOutput, includeUnchanged bool, results []reconcile.Result, runErr error) error {
-	report := applyReport{Subjects: []reconcile.Result{}}
+func writeApplyReport(writer io.Writer, jsonOutput bool, results []reconcile.Result, runErr error) error {
+	if results == nil {
+		results = []reconcile.Result{}
+	}
+	report := applyReport{Subjects: results}
+	totals := &report.Totals
+	totals.Subjects = len(results)
 	for _, result := range results {
-		report.Totals.Subjects++
-		report.Totals.Added += len(result.AddedGroups)
-		report.Totals.Removed += len(result.RemovedGroups)
+		totals.Added += len(result.AddedGroups)
+		totals.Removed += len(result.RemovedGroups)
 		switch subjectStatus(result) {
 		case "failed":
-			report.Totals.Failed++
+			totals.Failed++
 		case "applied":
-			report.Totals.Applied++
+			totals.Applied++
+		case "skipped":
+			totals.Skipped++
 		default:
-			report.Totals.Unchanged++
-			if !jsonOutput && !includeUnchanged {
-				continue
-			}
+			totals.Unchanged++
 		}
-		report.Subjects = append(report.Subjects, result)
 	}
 	if runErr != nil {
 		report.Error = runErr.Error()
@@ -189,78 +211,93 @@ func writeApplyReport(writer io.Writer, jsonOutput, includeUnchanged bool, resul
 	}
 	style := newTextStyle(writer)
 	var text strings.Builder
-	if runErr != nil && report.Totals.Failed == 0 {
-		fmt.Fprintf(&text, "%s %s\n\n", style.paint("✗ Apply failed:", color.FgHiRed), reportText(runErr.Error()))
+	if totals.Applied+totals.Failed+totals.Skipped > 0 {
+		text.WriteByte('\n')
 	}
-	fmt.Fprintf(&text, "%s %d total, %d applied, %d unchanged, %s; %d shown\n",
-		style.paint("Subjects:", color.Bold), report.Totals.Subjects, report.Totals.Applied, report.Totals.Unchanged, failedCount(style, report.Totals.Failed), len(report.Subjects))
-	fmt.Fprintf(&text, "%s %d added, %d removed\n", style.paint("Completed:", color.Bold), report.Totals.Added, report.Totals.Removed)
+	title := "Apply"
+	if runErr != nil {
+		title += " incomplete"
+	}
+	noun := "subjects"
+	if totals.Subjects == 1 {
+		noun = "subject"
+	}
+	fmt.Fprintf(&text, "%s %d %s", style.title(title), totals.Subjects, noun)
+	for _, count := range []struct {
+		n     int
+		label string
+	}{
+		{totals.Applied, "applied"}, {totals.Unchanged, "unchanged"}, {totals.Skipped, "skipped"}, {totals.Failed, "failed"},
+	} {
+		if count.n > 0 {
+			fmt.Fprintf(&text, ", %d %s", count.n, count.label)
+		}
+	}
+	text.WriteByte('\n')
+	if totals.Added+totals.Removed > 0 {
+		fmt.Fprintf(&text, "%s %d added, %d removed\n", style.title("Memberships"), totals.Added, totals.Removed)
+	}
 	_, err := io.WriteString(writer, text.String())
 	return err
 }
 
-func failedCount(style textStyle, failed int) string {
-	text := fmt.Sprintf("%d failed", failed)
-	if failed == 0 {
-		return text
-	}
-	return style.paint(text, color.FgHiRed)
-}
-
-// subjectStatus names a subject's outcome.
 func subjectStatus(result reconcile.Result) string {
 	switch {
-	case result.Error != "":
+	case result.Error != "" || result.FailedOperation != nil:
 		return "failed"
+	case result.Plan != nil && result.Plan.SkipReason != "":
+		return "skipped"
 	case len(result.AddedGroups)+len(result.RemovedGroups) > 0:
 		return "applied"
 	}
 	return "unchanged"
 }
 
-// subjectHeading names a subject and its outcome.
-func subjectHeading(style textStyle, result reconcile.Result) string {
-	status := subjectStatus(result)
-	attribute := map[string]color.Attribute{"failed": color.FgHiRed, "applied": color.FgHiGreen, "unchanged": color.Faint}[status]
-	return fmt.Sprintf("%s: %s\n", style.heading("Subject "+reportText(result.Subject)), style.paint(status, attribute))
-}
-
-// renderSubject renders one subject's report block.
 func renderSubject(style textStyle, result reconcile.Result) string {
 	var text strings.Builder
-	text.WriteString(subjectHeading(style, result))
-	if result.Plan != nil {
-		writePlanContext(&text, *result.Plan)
+	mark, attribute := "✓", color.FgHiGreen
+	status := subjectStatus(result)
+	switch status {
+	case "failed":
+		mark, attribute = "✗", color.FgHiRed
+	case "skipped":
+		mark, attribute = "–", color.FgHiYellow
 	}
-	for _, group := range result.AddedGroups {
-		fmt.Fprintf(&text, "  %s %s\n", style.paint("✓ Added:", color.FgHiGreen), reportText(group))
-	}
-	for _, group := range result.RemovedGroups {
-		fmt.Fprintf(&text, "  %s %s\n", style.paint("✓ Removed:", color.FgHiGreen), reportText(group))
-	}
-	if result.Error != "" {
-		fmt.Fprintf(&text, "  %s %s\n", style.paint("✗", color.FgHiRed), reportText(result.Error))
-	} else if result.FailedOperation != nil {
-		fmt.Fprintf(&text, "  %s %s %s\n", style.paint("✗ Failed:", color.FgHiRed), reportText(result.FailedOperation.Action), reportText(result.FailedOperation.Group))
-	}
-	if result.Plan != nil {
-		writeOutstanding(&text, style, "add", result.Plan.AddGroups, result.AddedGroups, result.FailedOperation)
-		writeOutstanding(&text, style, "remove", result.Plan.RemoveGroups, result.RemovedGroups, result.FailedOperation)
-		if subjectStatus(result) == "unchanged" {
-			fmt.Fprintf(&text, "  %s\n", noChangeReason(*result.Plan))
+	text.WriteString(style.result(mark, attribute, reportText(result.Subject)))
+	if status == "unchanged" || status == "skipped" {
+		text.WriteString(" " + status)
+		if result.Plan != nil {
+			fmt.Fprintf(&text, " (%s)", noChangeReason(*result.Plan))
 		}
-		fmt.Fprintf(&text, "  Next intent boundary: %s\n", reportTime(result.Plan.NextTransition))
+	}
+	if result.Plan != nil && result.Plan.User.Disabled {
+		text.WriteString(" disabled account, settled policy")
 	}
 	text.WriteByte('\n')
+	for _, group := range result.AddedGroups {
+		fmt.Fprintf(&text, "  %s\n", style.paint("+ "+reportText(group), color.FgGreen))
+	}
+	for _, group := range result.RemovedGroups {
+		fmt.Fprintf(&text, "  %s\n", style.paint("- "+reportText(group), color.FgRed))
+	}
+	if result.Error != "" {
+		fmt.Fprintf(&text, "  %s\n", style.paint(reportText(result.Error), color.FgHiRed))
+	} else if failed := result.FailedOperation; failed != nil {
+		fmt.Fprintf(&text, "  Failed: %s %s\n", reportText(failed.Action), reportText(failed.Group))
+	}
+	if result.Plan != nil && status == "failed" {
+		writeOutstanding(&text, "add", result.Plan.AddGroups, result.AddedGroups, result.FailedOperation)
+		writeOutstanding(&text, "remove", result.Plan.RemoveGroups, result.RemovedGroups, result.FailedOperation)
+	}
 	return text.String()
 }
 
-func writeOutstanding(text *strings.Builder, style textStyle, action string, planned, completed []string, failed *reconcile.MembershipOperation) {
+func writeOutstanding(text *strings.Builder, action string, planned, completed []string, failed *reconcile.MembershipOperation) {
 	for _, group := range planned {
 		if slices.Contains(completed, group) || failed != nil && failed.Action == action && failed.Group == group {
 			continue
 		}
-		fmt.Fprintf(text, "  %s %s %s\n", style.paint("– Not attempted:", color.FgHiYellow), action, reportText(group))
+		fmt.Fprintf(text, "  Not attempted: %s %s\n", action, reportText(group))
 	}
 }
 
@@ -280,10 +317,10 @@ func writeIntent(writer io.Writer, jsonOutput bool, accepted intent.Intent, stat
 	}
 	style := newTextStyle(writer)
 	var text strings.Builder
-	fmt.Fprintln(&text, style.heading("Intent "+reportText(accepted.Source)+"/"+reportText(accepted.ID)))
-	fmt.Fprintf(&text, "  Subject: %s\n  Phase: %s\n", reportText(accepted.Subject), accepted.PhaseAt(now))
+	fmt.Fprintf(&text, "%s %s\n", style.title(reportText(accepted.Source+"/"+accepted.ID)), accepted.PhaseAt(now))
+	fmt.Fprintf(&text, "  Subject: %s\n", reportText(accepted.Subject))
 	fmt.Fprintf(&text, "  Starts: %s\n  Ends: %s\n", accepted.StartsAt.Format(time.RFC3339), accepted.EndsAt.Format(time.RFC3339))
-	fmt.Fprintf(&text, "  Updated: %s\n\n%s\n", accepted.UpdatedAt.Format(time.RFC3339), style.heading("Subject reconciliation"))
+	fmt.Fprintf(&text, "  Updated: %s\n", accepted.UpdatedAt.Format(time.RFC3339))
 	for _, field := range []struct {
 		name  string
 		value *time.Time
@@ -291,21 +328,21 @@ func writeIntent(writer io.Writer, jsonOutput bool, accepted intent.Intent, stat
 		{"Last attempt", state.LastAttemptAt}, {"Last success", state.LastSuccessAt},
 		{"Next intent boundary", state.NextTransitionAt}, {"Next retry", state.NextRetryAt},
 	} {
-		fmt.Fprintf(&text, "  %s: %s\n", field.name, reportTime(field.value))
+		if field.value != nil {
+			fmt.Fprintf(&text, "  %s: %s\n", field.name, field.value.Format(time.RFC3339))
+		}
 	}
-	fmt.Fprintf(&text, "  Retry count: %d\n", state.RetryCount)
+	if state.LastAttemptAt == nil {
+		text.WriteString("  Last attempt: none\n")
+	}
+	if state.RetryCount != 0 {
+		fmt.Fprintf(&text, "  Retry count: %d\n", state.RetryCount)
+	}
 	if state.LastError != "" {
 		fmt.Fprintf(&text, "  %s %s\n", style.paint("✗ Last error:", color.FgHiRed), reportText(state.LastError))
 	}
 	_, err := io.WriteString(writer, text.String())
 	return err
-}
-
-func reportTime(value *time.Time) string {
-	if value == nil {
-		return "none"
-	}
-	return value.Format(time.RFC3339)
 }
 
 // reportText escapes characters that could change the report layout or

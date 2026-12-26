@@ -6,11 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"sort"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/pressly/goose/v3"
@@ -23,6 +22,7 @@ import (
 const (
 	migrationLockID      int64 = 557901720260820001
 	subjectLockNamespace       = "metabasis:subject"
+	accountLockNamespace       = "metabasis:account"
 	unlockTimeout              = 5 * time.Second
 )
 
@@ -32,6 +32,7 @@ var migrations embed.FS
 // State is the persisted operational outcome for one subject.
 type State struct {
 	Subject          string     `json:"subject"`
+	ManagedIdentity  string     `json:"managed_identity,omitempty"`
 	LastAttemptAt    *time.Time `json:"last_attempt_at,omitempty"`
 	LastSuccessAt    *time.Time `json:"last_success_at,omitempty"`
 	LastError        string     `json:"last_error,omitempty"`
@@ -63,8 +64,6 @@ type SubjectSession struct {
 }
 
 type queryer interface {
-	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
-	Query(context.Context, string, ...any) (pgx.Rows, error)
 	QueryRow(context.Context, string, ...any) pgx.Row
 }
 
@@ -140,40 +139,50 @@ func (s *Store) Migrate(ctx context.Context) error {
 
 // UpsertIntent durably replaces an intent and marks every affected subject due for reconciliation.
 func (s *Store) UpsertIntent(ctx context.Context, accepted intent.Intent, now time.Time) error {
-	transaction, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
-	if err != nil {
-		return fmt.Errorf("begin intent upsert: %w", err)
-	}
-	defer func() { _ = transaction.Rollback(context.WithoutCancel(ctx)) }()
-	if _, err := transaction.Exec(
-		ctx,
-		"SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))",
-		accepted.Source,
-		accepted.ID,
-	); err != nil {
-		return fmt.Errorf("lock intent identity: %w", err)
-	}
+	_, err := s.changeIntent(ctx, accepted.Source, accepted.ID, &accepted, now)
+	return err
+}
 
-	var previousSubject string
-	err = transaction.QueryRow(
-		ctx,
-		"SELECT subject FROM intents WHERE source = $1 AND id = $2 FOR UPDATE",
-		accepted.Source, accepted.ID,
-	).Scan(&previousSubject)
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return fmt.Errorf("load previous intent: %w", err)
-	}
-	for _, subject := range uniqueSubjects(previousSubject, accepted.Subject) {
-		if _, err := transaction.Exec(
-			ctx,
-			"SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))",
-			subjectLockNamespace,
-			subject,
-		); err != nil {
-			return fmt.Errorf("lock subject %q: %w", subject, err)
+// DeleteIntent removes an intent and schedules its previous subject in the same transaction.
+func (s *Store) DeleteIntent(ctx context.Context, source, id string, now time.Time) (string, error) {
+	return s.changeIntent(ctx, source, id, nil, now)
+}
+
+// Deliveries and operator corrections take the identity lock first, then
+// subject locks in lexical order, including both sides of a reassignment.
+func (s *Store) changeIntent(ctx context.Context, source, id string, replacement *intent.Intent, now time.Time) (string, error) {
+	var previous string
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		const acquire = "SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))"
+		if _, err := tx.Exec(ctx, acquire, source, id); err != nil {
+			return fmt.Errorf("lock intent identity: %w", err)
 		}
-	}
-	_, err = transaction.Exec(ctx, `
+		err := tx.QueryRow(ctx, "SELECT subject FROM intents WHERE source = $1 AND id = $2 FOR UPDATE", source, id).Scan(&previous)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("load previous intent: %w", err)
+		}
+		if replacement == nil && errors.Is(err, pgx.ErrNoRows) {
+			return intentNotFound(source, id)
+		}
+		var subjects []string
+		if previous != "" {
+			subjects = append(subjects, previous)
+		}
+		if replacement != nil && replacement.Subject != previous {
+			subjects = append(subjects, replacement.Subject)
+		}
+		slices.Sort(subjects)
+		for _, subject := range subjects {
+			if _, err := tx.Exec(ctx, acquire, subjectLockNamespace, subject); err != nil {
+				return fmt.Errorf("lock subject %q: %w", subject, err)
+			}
+		}
+		if replacement == nil {
+			if _, err := tx.Exec(ctx, "DELETE FROM intents WHERE source = $1 AND id = $2", source, id); err != nil {
+				return fmt.Errorf("delete intent: %w", err)
+			}
+		} else {
+			_, err := tx.Exec(ctx, `
 INSERT INTO intents (source, id, subject, starts_at, ends_at, cancelled, created_at, updated_at)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $7)
 ON CONFLICT (source, id) DO UPDATE SET
@@ -181,26 +190,31 @@ ON CONFLICT (source, id) DO UPDATE SET
     starts_at = EXCLUDED.starts_at,
     ends_at = EXCLUDED.ends_at,
     cancelled = EXCLUDED.cancelled,
-    updated_at = EXCLUDED.updated_at`,
-		accepted.Source, accepted.ID, accepted.Subject, accepted.StartsAt, accepted.EndsAt, accepted.Cancelled, now,
-	)
-	if err != nil {
-		return fmt.Errorf("upsert intent: %w", err)
-	}
-	for _, subject := range uniqueSubjects(previousSubject, accepted.Subject) {
-		if _, err := transaction.Exec(ctx, `
+    updated_at = EXCLUDED.updated_at`, source, id, replacement.Subject, replacement.StartsAt, replacement.EndsAt, replacement.Cancelled, now)
+			if err != nil {
+				return fmt.Errorf("upsert intent: %w", err)
+			}
+		}
+		for _, subject := range subjects {
+			if _, err := tx.Exec(ctx, `
 INSERT INTO reconciliation_state (subject, next_retry_at, updated_at)
 VALUES ($1, $2, $2)
-ON CONFLICT (subject) DO UPDATE SET next_retry_at = EXCLUDED.next_retry_at, updated_at = EXCLUDED.updated_at`,
-			subject, now,
-		); err != nil {
-			return fmt.Errorf("mark subject %q due: %w", subject, err)
+ON CONFLICT (subject) DO UPDATE SET
+    next_retry_at = EXCLUDED.next_retry_at,
+    updated_at = EXCLUDED.updated_at`, subject, now); err != nil {
+				return fmt.Errorf("mark subject %q due: %w", subject, err)
+			}
 		}
+		return nil
+	})
+	if err != nil {
+		return "", fmt.Errorf("change intent: %w", err)
 	}
-	if err := transaction.Commit(ctx); err != nil {
-		return fmt.Errorf("commit intent upsert: %w", err)
-	}
-	return nil
+	return previous, nil
+}
+
+func intentNotFound(source, id string) error {
+	return fmt.Errorf("intent %q/%q not found", source, id)
 }
 
 // LockSubject acquires a session advisory lock on a dedicated pool connection.
@@ -220,32 +234,41 @@ func (s *Store) LockSubject(ctx context.Context, subject string) (*SubjectSessio
 	return &SubjectSession{connection: connection, subject: subject}, nil
 }
 
-// Close unlocks the subject before returning its connection to the pool.
+// LockAccount serializes membership checks and writes across aliases of an
+// Entra object. The caller already holds its subject lock, never another alias's.
+func (s *SubjectSession) LockAccount(ctx context.Context, id, upn string) ([]intent.Intent, error) {
+	if _, err := s.connection.Exec(ctx, "SELECT pg_advisory_lock(hashtext($1), hashtext($2))", accountLockNamespace, id); err != nil {
+		return nil, fmt.Errorf("lock Entra account: %w", err)
+	}
+	// A just-moved intent may be waiting on the new UPN's first run.
+	// Graph's current UPN and object ID identify it before either alias writes.
+	rows, err := s.connection.Query(ctx, `
+SELECT i.source, i.id, i.subject, i.starts_at, i.ends_at, i.cancelled, i.created_at, i.updated_at
+FROM intents i JOIN reconciliation_state r USING (subject)
+WHERE i.subject <> $2 AND (
+    r.managed_identity = $1 OR
+    (r.managed_identity = '' AND lower(i.subject) IN (lower($1), lower($3)))
+)`, id, s.subject, upn)
+	if err != nil {
+		return nil, fmt.Errorf("list account intents: %w", err)
+	}
+	return scanIntents(rows)
+}
+
+// Close releases the subject and account locks on this dedicated connection.
 func (s *SubjectSession) Close() error {
 	if s == nil || s.connection == nil {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), unlockTimeout)
-	var unlocked bool
-	err := s.connection.QueryRow(
-		ctx,
-		"SELECT pg_advisory_unlock(hashtext($1), hashtext($2))",
-		subjectLockNamespace,
-		s.subject,
-	).Scan(&unlocked)
-	cancel()
-	if err == nil && unlocked {
-		s.connection.Release()
-		s.connection = nil
-		return nil
-	}
 	connection := s.connection
 	s.connection = nil
-	closeErr := discardConnection(connection)
-	if err != nil {
-		return errors.Join(fmt.Errorf("unlock subject %q: %w", s.subject, err), closeErr)
+	ctx, cancel := context.WithTimeout(context.Background(), unlockTimeout)
+	defer cancel()
+	if _, err := connection.Exec(ctx, "SELECT pg_advisory_unlock_all()"); err != nil {
+		return errors.Join(fmt.Errorf("unlock subject %q: %w", s.subject, err), discardConnection(connection))
 	}
-	return errors.Join(fmt.Errorf("unlock subject %q: lock was not held", s.subject), closeErr)
+	connection.Release()
+	return nil
 }
 
 func discardConnection(connection *pgxpool.Conn) error {
@@ -255,20 +278,11 @@ func discardConnection(connection *pgxpool.Conn) error {
 	return rawConnection.Close(ctx)
 }
 
-// ListIntents returns all accepted intents for a subject, including ended and cancelled intents.
-func (s *Store) ListIntents(ctx context.Context, subject string) ([]intent.Intent, error) {
-	return listIntents(ctx, s.pool, subject)
-}
-
-// ListIntents returns all accepted intents through the locked session.
+// ListIntents includes ended and cancelled intents.
 func (s *SubjectSession) ListIntents(ctx context.Context) ([]intent.Intent, error) {
-	return listIntents(ctx, s.connection, s.subject)
-}
-
-func listIntents(ctx context.Context, database queryer, subject string) ([]intent.Intent, error) {
-	rows, err := database.Query(ctx, `
+	rows, err := s.connection.Query(ctx, `
 SELECT source, id, subject, starts_at, ends_at, cancelled, created_at, updated_at
-FROM intents WHERE subject = $1 ORDER BY source, id`, subject)
+FROM intents WHERE subject = $1 ORDER BY source, id`, s.subject)
 	if err != nil {
 		return nil, fmt.Errorf("list subject intents: %w", err)
 	}
@@ -295,19 +309,22 @@ FROM intents WHERE source = $1 AND id = $2`, source, id).Scan(
 		&accepted.Source, &accepted.ID, &accepted.Subject, &accepted.StartsAt, &accepted.EndsAt,
 		&accepted.Cancelled, &accepted.CreatedAt, &accepted.UpdatedAt,
 	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return intent.Intent{}, intentNotFound(source, id)
+	}
 	if err != nil {
 		return intent.Intent{}, fmt.Errorf("get intent: %w", err)
 	}
 	return accepted, nil
 }
 
-// ListSubjects returns every subject that has an accepted intent.
+// ListSubjects includes unfinished settlements even when no intents remain.
 func (s *Store) ListSubjects(ctx context.Context) ([]string, error) {
 	return s.listSubjectQuery(ctx, `
 SELECT subject FROM intents
 UNION
 SELECT subject FROM reconciliation_state
-WHERE next_transition_at IS NOT NULL OR next_retry_at IS NOT NULL
+WHERE next_transition_at IS NOT NULL OR next_retry_at IS NOT NULL OR managed_identity <> ''
 ORDER BY subject`)
 }
 
@@ -361,10 +378,10 @@ func (s *SubjectSession) GetState(ctx context.Context) (State, error) {
 func getState(ctx context.Context, database queryer, subject string) (State, error) {
 	state := State{Subject: subject}
 	err := database.QueryRow(ctx, `
-SELECT last_attempt_at, last_success_at, last_error, next_transition_at, next_retry_at, retry_count, updated_at
+SELECT last_attempt_at, last_success_at, last_error, next_transition_at, next_retry_at, retry_count, updated_at, managed_identity
 FROM reconciliation_state WHERE subject = $1`, subject).Scan(
 		&state.LastAttemptAt, &state.LastSuccessAt, &state.LastError, &state.NextTransitionAt,
-		&state.NextRetryAt, &state.RetryCount, &state.UpdatedAt,
+		&state.NextRetryAt, &state.RetryCount, &state.UpdatedAt, &state.ManagedIdentity,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return state, nil
@@ -375,45 +392,51 @@ FROM reconciliation_state WHERE subject = $1`, subject).Scan(
 	return state, nil
 }
 
-// RecordSuccess persists a complete successful reconciliation outcome.
-func (s *Store) RecordSuccess(ctx context.Context, subject string, attemptedAt time.Time, nextTransition *time.Time) error {
-	return recordSuccess(ctx, s.pool, subject, attemptedAt, nextTransition)
+// BindIdentity records which account must be reconciled even if its UPN
+// changes or the last intent disappears after a partial Graph write.
+func (s *SubjectSession) BindIdentity(ctx context.Context, id string, now time.Time) error {
+	// When a new account takes over a released name, leave the missing
+	// account's outstanding settlement addressable under its immutable ID.
+	_, err := s.connection.Exec(ctx, `
+WITH retired AS (
+    INSERT INTO reconciliation_state (subject, managed_identity, updated_at)
+    SELECT managed_identity, managed_identity, $3
+    FROM reconciliation_state
+    WHERE subject = $1 AND managed_identity NOT IN ('', $1, $2)
+    ON CONFLICT (subject) DO UPDATE SET managed_identity = EXCLUDED.managed_identity
+    WHERE reconciliation_state.managed_identity = ''
+)
+INSERT INTO reconciliation_state (subject, managed_identity, next_retry_at, updated_at)
+VALUES ($1, $2, $3, $3)
+ON CONFLICT (subject) DO UPDATE SET
+    managed_identity = EXCLUDED.managed_identity,
+    next_retry_at = EXCLUDED.next_retry_at,
+    updated_at = EXCLUDED.updated_at`, s.subject, id, now)
+	if err != nil {
+		return fmt.Errorf("bind subject to directory account: %w", err)
+	}
+	return nil
 }
 
-// RecordSuccess writes a successful outcome through the locked session.
-func (s *SubjectSession) RecordSuccess(ctx context.Context, attemptedAt time.Time, nextTransition *time.Time) error {
-	return recordSuccess(ctx, s.connection, s.subject, attemptedAt, nextTransition)
-}
-
-func recordSuccess(ctx context.Context, database queryer, subject string, attemptedAt time.Time, nextTransition *time.Time) error {
-	_, err := database.Exec(ctx, `
+// RecordSuccess clears errors and retains any outstanding account binding.
+func (s *SubjectSession) RecordSuccess(ctx context.Context, attemptedAt time.Time, nextTransition *time.Time, identity string) error {
+	_, err := s.connection.Exec(ctx, `
 INSERT INTO reconciliation_state (
-    subject, last_attempt_at, last_success_at, last_error, next_transition_at, next_retry_at, retry_count, updated_at
-) VALUES ($1, $2, $2, '', $3, NULL, 0, $2)
+    subject, last_attempt_at, last_success_at, last_error, next_transition_at, next_retry_at, retry_count, updated_at, managed_identity
+) VALUES ($1, $2, $2, '', $3, NULL, 0, $2, $4)
 ON CONFLICT (subject) DO UPDATE SET
     last_attempt_at = EXCLUDED.last_attempt_at,
     last_success_at = EXCLUDED.last_success_at,
     last_error = '',
     next_transition_at = EXCLUDED.next_transition_at,
     next_retry_at = NULL,
+    managed_identity = EXCLUDED.managed_identity,
     retry_count = 0,
-    updated_at = EXCLUDED.updated_at`, subject, attemptedAt, nextTransition)
+    updated_at = EXCLUDED.updated_at`, s.subject, attemptedAt, nextTransition, identity)
 	if err != nil {
 		return fmt.Errorf("record reconciliation success: %w", err)
 	}
 	return nil
-}
-
-// RecordFailure persists an error, the derived transition, and the next retry.
-func (s *Store) RecordFailure(
-	ctx context.Context,
-	subject string,
-	attemptedAt time.Time,
-	message string,
-	nextTransition *time.Time,
-	nextRetry time.Time,
-) error {
-	return recordFailure(ctx, s.pool, subject, attemptedAt, message, nextTransition, nextRetry)
 }
 
 // RecordFailure writes a failed outcome through the locked session.
@@ -424,19 +447,7 @@ func (s *SubjectSession) RecordFailure(
 	nextTransition *time.Time,
 	nextRetry time.Time,
 ) error {
-	return recordFailure(ctx, s.connection, s.subject, attemptedAt, message, nextTransition, nextRetry)
-}
-
-func recordFailure(
-	ctx context.Context,
-	database queryer,
-	subject string,
-	attemptedAt time.Time,
-	message string,
-	nextTransition *time.Time,
-	nextRetry time.Time,
-) error {
-	_, err := database.Exec(ctx, `
+	_, err := s.connection.Exec(ctx, `
 INSERT INTO reconciliation_state (
     subject, last_attempt_at, last_error, next_transition_at, next_retry_at, retry_count, updated_at
 ) VALUES ($1, $2, $3, $4, $5, 1, $2)
@@ -446,7 +457,7 @@ ON CONFLICT (subject) DO UPDATE SET
     next_transition_at = EXCLUDED.next_transition_at,
     next_retry_at = EXCLUDED.next_retry_at,
     retry_count = reconciliation_state.retry_count + 1,
-    updated_at = EXCLUDED.updated_at`, subject, attemptedAt, message, nextTransition, nextRetry)
+    updated_at = EXCLUDED.updated_at`, s.subject, attemptedAt, message, nextTransition, nextRetry)
 	if err != nil {
 		return fmt.Errorf("record reconciliation failure: %w", err)
 	}
@@ -520,21 +531,4 @@ func scanIntents(rows pgx.Rows) ([]intent.Intent, error) {
 		return nil, fmt.Errorf("read intents: %w", err)
 	}
 	return intents, nil
-}
-
-func uniqueSubjects(values ...string) []string {
-	seen := make(map[string]struct{}, len(values))
-	result := make([]string, 0, len(values))
-	for _, value := range values {
-		if value == "" {
-			continue
-		}
-		if _, exists := seen[value]; exists {
-			continue
-		}
-		seen[value] = struct{}{}
-		result = append(result, value)
-	}
-	sort.Strings(result)
-	return result
 }

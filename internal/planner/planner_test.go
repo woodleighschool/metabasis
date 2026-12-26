@@ -21,7 +21,7 @@ func TestBuildUsesFirstMatchingRuleAndActiveStateForOverlappingIntents(t *testin
 		{Source: "freshservice", ID: "pending", Subject: "student@example.com", StartsAt: now.Add(30 * time.Minute), EndsAt: now.Add(2 * time.Hour)},
 	}
 
-	plan, err := Build(cfg, user, intents, now)
+	plan, err := Build(cfg, user, Subject{Intents: intents}, now)
 	if err != nil {
 		t.Fatalf("Build() error = %v", err)
 	}
@@ -60,7 +60,7 @@ func TestBuildSettledAssertionsPreserveUnmentionedStaffGroup(t *testing.T) {
 	plan, err := Build(cfg, domain.User{
 		Present: true,
 		Groups:  []string{"staff", "overseas_access", "overseas_mfa"},
-	}, intents, now)
+	}, Subject{Intents: intents}, now)
 	if err != nil {
 		t.Fatalf("Build() error = %v", err)
 	}
@@ -81,7 +81,7 @@ func TestBuildWithNoIntentsMakesNoAssertions(t *testing.T) {
 	plan, err := Build(cfg, domain.User{
 		Present: true,
 		Groups:  []string{"staff", "overseas_access", "overseas_mfa"},
-	}, nil, time.Date(2026, 9, 15, 0, 0, 0, 0, time.UTC))
+	}, Subject{}, time.Date(2026, 9, 15, 0, 0, 0, 0, time.UTC))
 	if err != nil {
 		t.Fatalf("Build() error = %v", err)
 	}
@@ -158,7 +158,7 @@ func TestBuildAppliesTravelMembershipContract(t *testing.T) {
 			plan, err := Build(
 				testConfig(t),
 				domain.User{Present: true, Groups: test.userGroups},
-				[]intent.Intent{accepted},
+				Subject{Name: accepted.Subject, Intents: []intent.Intent{accepted}},
 				now,
 			)
 			if err != nil {
@@ -237,4 +237,21 @@ rules:
 		t.Fatalf("config.Load() error = %v", err)
 	}
 	return cfg
+}
+
+func TestInactiveUsersKeepTheirTransitionWithoutTemporaryAccess(t *testing.T) {
+	t.Parallel()
+	cfg := testConfig(t)
+	now := time.Date(2026, 9, 15, 0, 0, 0, 0, time.UTC)
+	end := now.Add(time.Hour)
+	subject := Subject{Intents: []intent.Intent{{StartsAt: now.Add(-time.Hour), EndsAt: end}}}
+	disabled, err := Build(cfg, domain.User{Present: true, Disabled: true, Groups: []string{"staff", "overseas_access"}}, subject, now)
+	if err != nil || disabled.State != StateSettled || !slices.Equal(disabled.RemoveGroups, []string{"overseas_access"}) ||
+		!slices.Equal(disabled.AddGroups, []string{"home_access"}) || disabled.NextTransition == nil || !disabled.NextTransition.Equal(end) {
+		t.Fatalf("disabled = %+v, error = %v", disabled, err)
+	}
+	missing, err := Build(cfg, domain.User{}, subject, now)
+	if err != nil || missing.SkipReason == "" || missing.Rule != "" || missing.NextTransition == nil || !missing.NextTransition.Equal(end) {
+		t.Fatalf("missing = %+v, error = %v", missing, err)
+	}
 }

@@ -19,6 +19,9 @@ import (
 // commandOutput owns stderr. Finite commands show a live region of each
 // subject's stages in a terminal and print warnings; run writes JSON logs.
 type commandOutput struct {
+	ctx             context.Context
+	interrupt       func()
+	progressErr     error
 	activityEnabled bool
 	mu              sync.Mutex
 	out             io.Writer
@@ -34,6 +37,7 @@ type commandOutput struct {
 }
 
 func (o *commandOutput) start(cmd *cobra.Command) error {
+	o.ctx = cmd.Context()
 	o.out = cmd.ErrOrStderr()
 	o.style = newTextStyle(o.out)
 	o.daemon = cmd.Name() == "run"
@@ -58,15 +62,16 @@ func (o *commandOutput) start(cmd *cobra.Command) error {
 	return nil
 }
 
-func (o *commandOutput) finish(cmd *cobra.Command, err error) {
+func (o *commandOutput) finish(cmd *cobra.Command, err error) error {
 	interrupted := cmd.Context() != nil && errors.Is(context.Cause(cmd.Context()), errInterrupted)
 	terminated := cmd.Context() != nil && errors.Is(context.Cause(cmd.Context()), errTerminated)
 	if interrupted {
 		err = errInterrupted
 	}
 	o.stop()
+	err = errors.Join(err, o.progressErr)
 	if err == nil && o.logger == nil {
-		return
+		return nil
 	}
 	if cmd.Name() == "run" {
 		if o.logger == nil {
@@ -80,13 +85,13 @@ func (o *commandOutput) finish(cmd *cobra.Command, err error) {
 		default:
 			o.logger.Info("Service stopped")
 		}
-		return
+		return err
 	}
 	if err == nil {
-		return
+		return nil
 	}
 	message := err.Error()
-	if o.reportError {
+	if o.reportError && o.progressErr == nil {
 		message = strings.SplitN(message, "\n", 2)[0]
 	}
 	style := newTextStyle(cmd.ErrOrStderr())
@@ -95,6 +100,7 @@ func (o *commandOutput) finish(cmd *cobra.Command, err error) {
 		message, label = "Interrupted.", style.paint("–", color.FgHiYellow)
 	}
 	_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "%s %s\n", label, reportText(strings.Join(strings.Fields(message), " ")))
+	return err
 }
 
 func (o *commandOutput) stop() {
@@ -103,7 +109,7 @@ func (o *commandOutput) stop() {
 	o.interactive = false
 	o.activityEnabled = false
 	if o.progress != nil {
-		o.progress.stop()
+		o.progressErr = o.progress.stop()
 		o.progress = nil
 	}
 }
@@ -119,10 +125,9 @@ func (w reportWriter) Write(data []byte) (int, error) {
 	return w.Writer.Write(data)
 }
 
-// subjectDone streams a finished subject's report block to out. In a
-// terminal, a subject the report leaves out still leaves its outcome line in
-// place of its live activity.
-func (o *commandOutput) subjectDone(out io.Writer, result reconcile.Result, includeUnchanged bool) error {
+// subjectDone streams completed writes and failures. A single-subject run
+// also reports why the selected subject needed no writes.
+func (o *commandOutput) subjectDone(out io.Writer, result reconcile.Result, showUnchanged bool) error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if o.progress != nil {
@@ -132,14 +137,10 @@ func (o *commandOutput) subjectDone(out io.Writer, result reconcile.Result, incl
 	if writer, ok := out.(reportWriter); ok {
 		out = writer.Writer
 	}
-	style := newTextStyle(out)
-	var text string
-	switch {
-	case includeUnchanged || subjectStatus(result) != "unchanged":
-		text = renderSubject(style, result)
-	default:
+	if !showUnchanged && subjectStatus(result) == "unchanged" {
 		return nil
 	}
+	text := renderSubject(newTextStyle(out), result)
 	if o.progress != nil {
 		return o.progress.write(out, text)
 	}
@@ -177,12 +178,9 @@ func (h *activityHandler) Handle(ctx context.Context, record slog.Record) error 
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if a.stage || a.progress || a.status {
-		if o.activityEnabled || o.interactive {
+		if o.activityEnabled {
 			if o.progress == nil {
-				o.progress = newTerminalProgress(o.out)
-				if !o.interactive {
-					o.progress.startPlain()
-				}
+				o.progress = newTerminalProgress(o.ctx, o.out, o.interactive, o.interrupt)
 			}
 			o.progress.update(a)
 		}

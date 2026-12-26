@@ -60,6 +60,7 @@ Fill `.env` with values for the `${...}` names in `config.yaml`. Docker Compose 
 | `metabasis validate`                                | Validate configuration and exit             |
 | `metabasis plan --event request.json`               | Print a read-only plan for one event        |
 | `metabasis intents list`                            | Inspect accepted intents                    |
+| `metabasis intents delete freshservice SR-12345`    | Delete an intent and reconcile its subject  |
 | `metabasis apply --subject student@example.invalid` | Reconcile one stored subject now            |
 | `metabasis apply --all`                             | Reconcile every stored subject now          |
 | `metabasis run`                                     | Serve webhooks and scheduled reconciliation |
@@ -83,26 +84,32 @@ docker compose run --rm \
   metabasis plan --event /request.json
 ```
 
-Finite commands write their report to stdout; `apply` writes each subject as it
-finishes, then the totals. A suitable stderr terminal shows delayed current
-activity per subject, including membership counts. Completed activity disappears;
-results have the same content in terminals and pipes. JSON, CI and dumb terminals
-suppress progress; `--no-progress` disables it explicitly. `NO_COLOR` controls
-colour. Warnings and errors go to stderr.
-`validate`, `plan`, `apply`, and `intents` commands accept `--json` for one final
-JSON document. Failed operations retain available results; startup failures leave
-stdout empty. `schema` writes its native JSON document.
+Finite commands write their reports to stdout. Slow operations show live progress
+on a terminal and occasional milestones on plain stderr. `--no-progress` and
+`--json` suppress progress. `NO_COLOR` disables colour. Warnings and command
+errors go to stderr. Use `--json` on `validate`, `plan`, `apply` and `intents`
+for one complete document.
 
-Human reports use `➤` subject and intent headings, `→` membership transitions, `✓` completed changes, `✗` failures and `–` operations not attempted. Warnings use `!`; details use indented `label: value` lines. The intent inventory remains a table.
+`plan --event` previews one subject with the event overlaid on stored intents.
+It shows the rule, aggregate state, contributing intents, proposed membership
+changes, satisfied assertions, preserved memberships and next transition.
 
-`plan` explains the matched rule, aggregate state, contributing intents, and
-present/absent assertions, including assertions already satisfied. `apply`
-reports completed additions and removals, failed and unattempted writes, and
-totals across the whole run. `apply --all` shows changed and failed subjects;
-add `--include-unchanged` to include unchanged subjects in human output. JSON
-includes every subject in the selected execution scope.
-`apply --subject` always shows the requested subject. Membership results describe
-completed API calls; they are not a subsequent directory read.
+`apply` streams completed additions (`+`) and removals (`-`) per subject. If a
+write fails, the subject's result includes the error and any remaining writes.
+`--subject` explains an unchanged result for that subject. `--all` reconciles
+every stored subject and counts unchanged subjects in the totals. Add `-v` or
+`--verbose` to list them. JSON includes every subject in the selected scope.
+
+Use `metabasis intents delete freshservice SR-12345 --dry-run` to preview the
+remaining policy. Omit `--dry-run` to delete the record and reconcile immediately.
+Other active intents still apply. When the last intent goes away, Metabasis
+applies the settled policy to the account it managed. Deleting an unprocessed
+intent on its own leaves Entra alone.
+
+The deletion commits before Graph writes. If cleanup fails, the command reports
+both outcomes and exits nonzero. The service retries the subject. Use
+`apply --subject` to retry now. A later webhook can recreate the same intent.
+For an upstream cancellation, send `cancelled: true` to retain the record.
 
 `run` writes JSON diagnostic records to stderr. Startup, shutdown and membership
 changes use `info`; routine stages and unchanged cycles use `debug`. Configuration
@@ -145,11 +152,44 @@ The canonical webhook body is:
 }
 ```
 
-Each configured webhook source uses bearer authentication. Repeated `(source, id)` deliveries replace the stored intent and wake reconciliation immediately.
+Each configured webhook source uses bearer authentication. Repeated `(source, id)` deliveries replace the stored intent and wake reconciliation immediately. If the subject changes, the previous subject is recalculated too. Moving the last intent away from a managed account triggers the same settlement as deletion.
 
 ## 🔄 Reconciliation
 
-The first matching CEL rule applies to a subject. The service selects one aggregate state across all known intents: active takes precedence over pending, while settled means every known intent has ended or was cancelled. A subject with no known intents produces no membership assertions.
+The first matching CEL rule applies to a subject. The service selects one aggregate state across all known intents: active takes precedence over pending, while settled means every known intent has ended or was cancelled. A subject with no intents has no assertions once settlement succeeds.
+
+Metabasis follows the Entra object ID through settlement. Intents under
+different names for the same managed account contribute to the same policy.
+Prefer the object ID in webhooks. If a UPN changes owners during a trip,
+Metabasis refuses to transfer access. Correct or delete the outstanding
+intent and resubmit with the intended account's object ID. After a name is
+reused, any skipped cleanup remains addressable by the former object ID.
+
+A disabled account uses the settled policy. A missing user is skipped and
+clears any previous failure. Both keep their next intent boundary. If the
+account is missing or no rule matches at settlement, the service retains
+the binding without retrying. Restore the account or rule, then run
+`apply --subject` with the original subject. Membership lookup failures,
+missing groups, permission errors and unrecognised responses still fail
+reconciliation.
+
+### Upgrading from schema 1
+
+Check unfinished subjects for reassigned UPNs before starting the service.
+Schema 1 stored only the submitted name. A past reassignment and a manual
+lookup can both leave a row with no intents. Review these accounts too.
+
+```sql
+SELECT subject, last_attempt_at, last_error
+FROM reconciliation_state r
+WHERE last_attempt_at IS NOT NULL
+  AND NOT EXISTS (SELECT FROM intents WHERE subject = r.subject);
+```
+
+For a confirmed outstanding grant, submit a cancelled intent with the
+verified object ID to apply the settled policy.
+
+### Group assertions
 
 `identity.groups` maps provider group IDs to aliases available to CEL and membership assertions. `present` adds a missing membership, `absent` removes an existing membership, and an unmentioned alias is preserved. Writable aliases must resolve to exactly one group ID. Adds are attempted before removals; Graph failures leave the accepted intent intact and persist retry state.
 
@@ -166,7 +206,7 @@ The `metrics_listen` address (default `:8081`) serves `/metrics`. It includes st
 
 Database-derived gauges are collected at scrape time. If that query fails, `/metrics` remains available, `metabasis_state_collection_success` is `0`, the stale database gauges are omitted, and the database error is logged.
 
-Read-only `intents` commands may run alongside the service. Webhook updates and reconciliation are serialized per subject through PostgreSQL advisory locks.
+The CLI can run alongside the service. Deletions, webhook updates and reconciliation are serialized per subject through PostgreSQL advisory locks.
 
 ## 🧑‍💻 Development
 

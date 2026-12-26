@@ -85,17 +85,20 @@ func TestRunCycleLogsMembershipChangesAtInfo(t *testing.T) {
 	}
 }
 
-func TestRunCycleDoesNotLogParentCancellationAsFailure(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
+func TestShutdownRetainsCompletedMembershipChanges(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
 	reconcileSubjects := func(context.Context) ([]reconcile.Result, error) {
-		return []reconcile.Result{{Subject: "user@example.invalid"}}, context.Canceled
+		cancel()
+		return []reconcile.Result{
+			{Subject: "completed@example.invalid", RemovedGroups: []string{"temporary"}},
+			{Subject: "pending@example.invalid", Error: "context canceled"},
+		}, context.Canceled
 	}
 	var output bytes.Buffer
-	runCycle(ctx, reconcileSubjects, slog.New(slog.NewJSONHandler(&output, &slog.HandlerOptions{Level: slog.LevelDebug})))
-
-	if records := decodeLoopLogRecords(t, output.Bytes()); len(records) != 0 {
-		t.Errorf("shutdown produced log records: %#v", records)
+	runCycle(ctx, reconcileSubjects, slog.New(slog.NewJSONHandler(&output, nil)))
+	if records := decodeLoopLogRecords(t, output.Bytes()); len(records) != 1 || records[0].Level != "INFO" || !strings.Contains(output.String(), "temporary") {
+		t.Errorf("shutdown records: %s", output.String())
 	}
 }
 

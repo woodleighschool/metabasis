@@ -1,9 +1,9 @@
 package planner
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
-	"sort"
 	"time"
 
 	"github.com/woodleighschool/metabasis/internal/config"
@@ -31,6 +31,7 @@ const (
 type Plan struct {
 	Subject        string        `json:"subject"`
 	User           domain.User   `json:"user"`
+	SkipReason     string        `json:"skip_reason,omitempty"`
 	Rule           string        `json:"rule,omitempty"`
 	State          State         `json:"state,omitempty"`
 	Intents        []IntentPhase `json:"intents"`
@@ -42,36 +43,28 @@ type Plan struct {
 	NextTransition *time.Time    `json:"next_transition,omitempty"`
 }
 
-// Build derives membership assertions from all known intents for a subject.
-func Build(cfg *config.Config, user domain.User, intents []intent.Intent, now time.Time) (Plan, error) {
+// Subject can still need settlement after its last intent moves or is deleted.
+type Subject struct {
+	Name              string
+	Intents           []intent.Intent
+	SettlementPending bool
+}
+
+// Build derives membership assertions from the subject's current intents.
+func Build(cfg *config.Config, user domain.User, subject Subject, now time.Time) (Plan, error) {
 	if cfg == nil {
 		return Plan{}, fmt.Errorf("config is required")
 	}
 	plan := Plan{
+		Subject:       subject.Name,
 		User:          user,
-		Intents:       make([]IntentPhase, 0, len(intents)),
+		Intents:       make([]IntentPhase, 0, len(subject.Intents)),
 		CurrentGroups: uniqueSorted(user.Groups),
-	}
-	if len(intents) != 0 {
-		plan.Subject = intents[0].Subject
-	}
-
-	ruleIndex := -1
-	for index, program := range cfg.Programs {
-		matches, err := program.Eval(user)
-		if err != nil {
-			return Plan{}, fmt.Errorf("evaluate rule %q: %w", cfg.Rules[index].Name, err)
-		}
-		if matches {
-			ruleIndex = index
-			plan.Rule = cfg.Rules[index].Name
-			break
-		}
 	}
 
 	hasPending := false
 	hasActive := false
-	for _, accepted := range intents {
+	for _, accepted := range subject.Intents {
 		phase := accepted.PhaseAt(now)
 		plan.Intents = append(plan.Intents, IntentPhase{Source: accepted.Source, ID: accepted.ID, Phase: phase})
 		if transition := accepted.NextTransitionAt(now); transition != nil &&
@@ -88,36 +81,55 @@ func Build(cfg *config.Config, user domain.User, intents []intent.Intent, now ti
 		}
 	}
 
-	if len(intents) != 0 {
+	if len(subject.Intents) != 0 || subject.SettlementPending {
 		plan.State = StateSettled
 	}
-	if hasPending {
-		plan.State = StatePending
+	slices.SortFunc(plan.Intents, func(a, b IntentPhase) int {
+		return cmp.Or(cmp.Compare(a.Source, b.Source), cmp.Compare(a.ID, b.ID))
+	})
+	if plan.State == "" {
+		return plan, nil
 	}
-	if hasActive {
-		plan.State = StateActive
+	if !user.Disabled {
+		switch {
+		case hasActive:
+			plan.State = StateActive
+		case hasPending:
+			plan.State = StatePending
+		}
 	}
-	if ruleIndex >= 0 && plan.State != "" {
+	if !user.Present {
+		plan.SkipReason = "Entra user not found"
+		return plan, nil
+	}
+
+	for index, program := range cfg.Programs {
+		matches, err := program.Eval(user)
+		if err != nil {
+			return Plan{}, fmt.Errorf("evaluate rule %q: %w", cfg.Rules[index].Name, err)
+		}
+		if !matches {
+			continue
+		}
+		plan.Rule = cfg.Rules[index].Name
 		var assertions config.GroupAssertions
 		switch plan.State {
 		case StatePending:
-			assertions = cfg.Rules[ruleIndex].States.Pending
+			assertions = cfg.Rules[index].States.Pending
 		case StateActive:
-			assertions = cfg.Rules[ruleIndex].States.Active
+			assertions = cfg.Rules[index].States.Active
 		case StateSettled:
-			assertions = cfg.Rules[ruleIndex].States.Settled
+			assertions = cfg.Rules[index].States.Settled
 		}
 		plan.PresentGroups = uniqueSorted(assertions.Present)
 		plan.AbsentGroups = uniqueSorted(assertions.Absent)
 		plan.AddGroups = difference(plan.PresentGroups, plan.CurrentGroups)
 		plan.RemoveGroups = intersection(plan.AbsentGroups, plan.CurrentGroups)
+		break
 	}
-	sort.Slice(plan.Intents, func(i, j int) bool {
-		if plan.Intents[i].Source != plan.Intents[j].Source {
-			return plan.Intents[i].Source < plan.Intents[j].Source
-		}
-		return plan.Intents[i].ID < plan.Intents[j].ID
-	})
+	if plan.Rule == "" && subject.SettlementPending {
+		plan.SkipReason = "no matching rule for a managed account, check memberships"
+	}
 	return plan, nil
 }
 
@@ -142,7 +154,7 @@ func difference(left, right []string) []string {
 }
 
 func uniqueSorted(values []string) []string {
-	result := append([]string(nil), values...)
-	sort.Strings(result)
+	result := slices.Clone(values)
+	slices.Sort(result)
 	return slices.Compact(result)
 }

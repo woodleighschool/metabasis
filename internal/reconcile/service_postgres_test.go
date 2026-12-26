@@ -22,14 +22,20 @@ import (
 
 type fakeDirectory struct {
 	user     domain.User
+	resolved string
 	err      error
 	added    []string
 	removed  []string
 	addErrAt int
 }
 
-func (d *fakeDirectory) Resolve(context.Context, string, map[string][]string) (domain.User, error) {
+func (d *fakeDirectory) Resolve(_ context.Context, subject string) (domain.User, error) {
+	d.resolved = subject
 	return d.user, d.err
+}
+
+func (d *fakeDirectory) Groups(context.Context, string, map[string][]string) ([]string, error) {
+	return d.user.Groups, d.err
 }
 
 func (d *fakeDirectory) AddGroupMember(_ context.Context, groupID, _ string) error {
@@ -344,4 +350,349 @@ rules:
 		t.Fatalf("config.Load() error = %v", err)
 	}
 	return cfg
+}
+
+func TestReassignedIntentSettlesItsFormerSubjectOnce(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	db := testdb.Open(t)
+	cfg := loadTestConfig(t)
+	now := time.Date(2026, 9, 1, 0, 30, 0, 0, time.UTC)
+	old := "old@example.invalid"
+	event := intent.Intent{Source: "travel", ID: "123", Subject: old, StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour)}
+	directory := &fakeDirectory{user: domain.User{Present: true, ID: "old-user", Groups: []string{"staff", "home_access"}}}
+	service, err := New(cfg, db, directory, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service.now = func() time.Time { return now }
+	if err := db.UpsertIntent(ctx, event, now); err != nil {
+		t.Fatal(err)
+	}
+	granted, err := service.ReconcileSubject(ctx, old)
+	if err != nil || !slices.Contains(granted.AddedGroups, "overseas_access") {
+		t.Fatalf("grant = %+v, error = %v", granted, err)
+	}
+	directory.user.Groups = []string{"staff", "overseas_access", "overseas_mfa"}
+	event.Subject = "new@example.invalid"
+	if err := db.UpsertIntent(ctx, event, now); err != nil {
+		t.Fatal(err)
+	}
+
+	directory.err = errors.New("Graph unavailable")
+	if _, err := service.ReconcileSubject(ctx, old); err == nil {
+		t.Fatal("resolution unexpectedly succeeded")
+	}
+	directory.err = nil
+	recovered, err := service.ReconcileSubject(ctx, old)
+	if err != nil || !slices.Equal(recovered.AddedGroups, []string{"home_access"}) ||
+		!slices.Equal(recovered.RemovedGroups, []string{"overseas_access"}) {
+		t.Fatalf("settlement = %+v, error = %v", recovered, err)
+	}
+	for _, subject := range []string{old, "unrelated@example.invalid"} {
+		result, err := service.ReconcileSubject(ctx, subject)
+		if err != nil || len(result.AddedGroups)+len(result.RemovedGroups) != 0 {
+			t.Fatalf("unexpected assertions for %s: %+v, err = %v", subject, result, err)
+		}
+	}
+}
+
+func TestDeleteIntentReconcilesRemainingPolicyAndRetriesSettlement(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	db := testdb.OpenWithMaxConnections(t, 1)
+	now := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
+	const subject = "staff@example.invalid"
+	directory := &fakeDirectory{user: domain.User{Present: true, ID: "original-id", Groups: []string{"staff", "home_access"}}}
+	s, err := New(loadTestConfig(t), db, directory, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.now = func() time.Time { return now }
+	for _, source := range []string{"travel", "other"} {
+		event := intent.Intent{Source: source, ID: "123", Subject: subject, StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour)}
+		if err := db.UpsertIntent(ctx, event, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.ReconcileSubject(ctx, subject); err != nil {
+		t.Fatal(err)
+	}
+	directory.user.Groups = []string{"staff", "overseas_access", "overseas_mfa"}
+	directory.user.UserPrincipalName = "renamed@example.invalid"
+	directory.added, directory.removed = nil, nil
+	kept, err := s.DeleteIntent(ctx, "travel", "123")
+	if err != nil || kept.Plan.State != "active" || len(kept.Plan.Intents) != 1 || kept.Plan.Intents[0].Source != "other" ||
+		len(directory.added)+len(directory.removed) != 0 || kept.Plan.User.ID != directory.user.ID || kept.Plan.User.UserPrincipalName != directory.user.UserPrincipalName {
+		t.Fatalf("after deleting one of two active intents: %+v, lookup %q, err %v", kept, directory.resolved, err)
+	}
+	preview, err := s.PlanDeletion(ctx, "other", "123")
+	if err != nil || !slices.Equal(preview.RemoveGroups, []string{"overseas_access"}) || len(directory.removed)+len(directory.added) != 0 {
+		t.Fatalf("preview = %+v, err = %v", preview, err)
+	}
+	directory.addErrAt = 1
+	partial, err := s.DeleteIntent(ctx, "other", "123")
+	if err == nil || partial.Subject != subject || partial.FailedOperation == nil {
+		t.Fatalf("expected a committed delete and failed settlement: %+v, err = %v", partial, err)
+	}
+	if all, err := db.ListAllIntents(ctx); err != nil || len(all) != 0 {
+		t.Fatalf("intents after delete = %+v, err = %v", all, err)
+	}
+	state, err := db.GetState(ctx, subject)
+	if err != nil || state.NextRetryAt == nil || state.ManagedIdentity != directory.user.ID {
+		t.Fatalf("lost pending cleanup: state = %+v, err = %v", state, err)
+	}
+	now = *state.NextRetryAt
+	retried, err := s.ReconcileDue(ctx)
+	if err != nil || len(retried) != 1 || !slices.Equal(retried[0].RemovedGroups, []string{"overseas_access"}) {
+		t.Fatalf("retry = %+v, err = %v", retried, err)
+	}
+	if state, err := db.GetState(ctx, subject); err != nil || state.ManagedIdentity != "" || state.LastError != "" || state.NextRetryAt != nil {
+		t.Fatalf("state after settlement = %+v, err = %v", state, err)
+	}
+}
+
+func TestMissingAccountClearsFailureAndRetainsNextBoundary(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	db := testdb.Open(t)
+	now := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
+	event := intent.Intent{Source: "travel", ID: "123", Subject: "gone@example.invalid", StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour)}
+	if err := db.UpsertIntent(ctx, event, now); err != nil {
+		t.Fatal(err)
+	}
+	directory := &fakeDirectory{err: errors.New("Graph unavailable")}
+	s, err := New(loadTestConfig(t), db, directory, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.now = func() time.Time { return now }
+	if _, err := s.ReconcileSubject(ctx, event.Subject); err == nil {
+		t.Fatal("unexpected Graph success")
+	}
+	directory.err = nil
+	result, err := s.ReconcileSubject(ctx, event.Subject)
+	if err != nil || result.Plan.SkipReason == "" || len(directory.added)+len(directory.removed) != 0 {
+		t.Fatalf("missing user = %+v, err = %v", result, err)
+	}
+	state, err := db.GetState(ctx, event.Subject)
+	if err != nil || state.NextRetryAt != nil || state.LastError != "" || state.NextTransitionAt == nil || !state.NextTransitionAt.Equal(event.EndsAt) {
+		t.Fatalf("missing user state = %+v, err = %v", state, err)
+	}
+	if m, err := db.CollectMetrics(ctx, now); err != nil || m.FailedSubjectCount != 0 || m.DueSubjectCount != 0 {
+		t.Fatalf("alert remains active: %+v, err = %v", m, err)
+	}
+}
+
+func TestMovedIntentAcrossUPNRenameKeepsAccountActive(t *testing.T) {
+	for _, rename := range []struct{ from, to string }{{"z@example.invalid", "a@example.invalid"}, {"a@example.invalid", "z@example.invalid"}} {
+		t.Run(rename.from, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			db := testdb.OpenWithMaxConnections(t, 1)
+			now := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
+			event := intent.Intent{Source: "travel", ID: "request", Subject: rename.from, StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour)}
+			d := &fakeDirectory{user: domain.User{Present: true, ID: "same-id", Groups: []string{"staff", "overseas_access", "overseas_mfa"}}}
+			s, err := New(loadTestConfig(t), db, d, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.now = func() time.Time { return now }
+			old := event.Subject
+			for _, name := range []string{old, rename.to} {
+				event.Subject = name
+				d.user.UserPrincipalName = name
+				if err := db.UpsertIntent(ctx, event, now); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := s.ReconcileDue(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if len(d.added)+len(d.removed) != 0 {
+				t.Fatalf("alias change modified active account: added %v, removed %v", d.added, d.removed)
+			}
+			if state, err := db.GetState(ctx, old); err != nil || state.NextTransitionAt != nil || state.ManagedIdentity != "" {
+				t.Fatalf("former alias still scheduled: %+v, err %v", state, err)
+			}
+			now = event.EndsAt
+			settled, err := s.ReconcileDue(ctx)
+			if err != nil || len(settled) != 1 || !slices.Equal(settled[0].RemovedGroups, []string{"overseas_access"}) {
+				t.Fatalf("expiry = %+v, err %v", settled, err)
+			}
+		})
+	}
+}
+
+func TestDeletingPartiallyAppliedIntentWhileAccountUnavailable(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	db := testdb.Open(t)
+	now := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
+	event := intent.Intent{Source: "travel", ID: "request", Subject: "moved@example.invalid", StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour)}
+	if err := db.UpsertIntent(ctx, event, now); err != nil {
+		t.Fatal(err)
+	}
+	cfg := loadTestConfig(t)
+	d := &fakeDirectory{user: domain.User{Present: true, ID: "original", Groups: []string{"staff", "home_access"}}, addErrAt: 2}
+	service := func() *Service {
+		s, err := New(cfg, db, d, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.now = func() time.Time { return now }
+		return s
+	}
+	first, err := service().ReconcileSubject(ctx, event.Subject)
+	if err == nil || !slices.Equal(first.AddedGroups, []string{"overseas_access"}) {
+		t.Fatalf("partial grant = %+v, err %v", first, err)
+	}
+	d.user = domain.User{}
+	deleted, err := service().DeleteIntent(ctx, event.Source, event.ID)
+	if err != nil || deleted.Plan.SkipReason == "" || d.resolved != "original" {
+		t.Fatalf("delete = %+v, lookup %q, err %v", deleted, d.resolved, err)
+	}
+	state, err := db.GetState(ctx, event.Subject)
+	if err != nil || state.LastError != "" || state.NextRetryAt != nil || state.NextTransitionAt != nil || state.ManagedIdentity != "original" {
+		t.Fatalf("skipped cleanup state = %+v, err %v", state, err)
+	}
+	d.user = domain.User{Present: true, ID: "original", Groups: []string{"overseas_access", "home_access"}}
+	unmatched, err := service().ReconcileSubject(ctx, event.Subject)
+	if err != nil || unmatched.Plan.SkipReason == "" || len(d.removed) != 0 {
+		t.Fatalf("missing rule = %+v, err %v", unmatched, err)
+	}
+	d.user.Groups = append(d.user.Groups, "staff")
+	repaired, err := service().ReconcileSubject(ctx, event.Subject)
+	if err != nil || !slices.Equal(repaired.RemovedGroups, []string{"overseas_access"}) || d.resolved != "original" {
+		t.Fatalf("restored account = %+v, lookup %q, err %v", repaired, d.resolved, err)
+	}
+}
+
+// An account may keep its ID after a rename, and its former UPN can refer
+// to a different account. Writes must go to the resolved object.
+type directoryAccounts struct {
+	users      map[string]domain.User
+	writes     []string
+	beforeRead func()
+}
+
+func (d *directoryAccounts) Resolve(_ context.Context, key string) (domain.User, error) {
+	if u, ok := d.users[key]; ok {
+		return u, nil
+	}
+	for _, u := range d.users {
+		if strings.EqualFold(u.UserPrincipalName, key) {
+			return u, nil
+		}
+	}
+	return domain.User{}, nil
+}
+func (d *directoryAccounts) Groups(_ context.Context, id string, _ map[string][]string) ([]string, error) {
+	if d.beforeRead != nil {
+		d.beforeRead()
+	}
+	return slices.Clone(d.users[id].Groups), nil
+}
+func (d *directoryAccounts) AddGroupMember(_ context.Context, group, id string) error {
+	d.writes = append(d.writes, id+"+"+group)
+	user := d.users[id]
+	user.Groups = append(user.Groups, strings.ReplaceAll(group, "-", "_"))
+	d.users[id] = user
+	return nil
+}
+func (d *directoryAccounts) RemoveGroupMember(_ context.Context, group, id string) error {
+	d.writes = append(d.writes, id+"-"+group)
+	user := d.users[id]
+	user.Groups = slices.DeleteFunc(user.Groups, func(alias string) bool { return alias == strings.ReplaceAll(group, "-", "_") })
+	d.users[id] = user
+	return nil
+}
+
+func TestUPNReassignmentNeverTransfersAnOutstandingGrant(t *testing.T) {
+	for _, deleted := range []bool{true, false} {
+		t.Run(map[bool]string{true: "recreated", false: "renamed"}[deleted], func(t *testing.T) {
+			ctx := t.Context()
+			db := testdb.Open(t)
+			now := time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
+			event := intent.Intent{Source: "travel", ID: "old", Subject: "traveller@example.invalid", StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour)}
+			d := &directoryAccounts{users: map[string]domain.User{
+				"original": {Present: true, ID: "original", UserPrincipalName: event.Subject, Groups: []string{"staff", "home_access"}},
+			}}
+			service, err := New(loadTestConfig(t), db, d, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			service.now = func() time.Time { return now }
+			if err := db.UpsertIntent(ctx, event, now); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := service.ReconcileDue(ctx); err != nil {
+				t.Fatal(err)
+			}
+			original := d.users["original"]
+			if !slices.Contains(original.Groups, "overseas_access") {
+				t.Fatal("expected initial grant")
+			}
+			if deleted {
+				delete(d.users, "original")
+			} else {
+				original.UserPrincipalName = "renamed@example.invalid"
+				d.users["original"] = original
+			}
+			d.users["replacement"] = domain.User{Present: true, ID: "replacement", UserPrincipalName: event.Subject, Groups: []string{"staff", "home_access"}}
+			d.writes = nil
+			if _, err := service.ReconcileSubject(ctx, event.Subject); err == nil || !strings.Contains(err.Error(), "different Entra account") || len(d.writes) != 0 {
+				t.Fatalf("ambiguous owner: %v writes=%v", err, d.writes)
+			}
+			if _, err := service.DeleteIntent(ctx, event.Source, event.ID); err != nil {
+				t.Fatal(err)
+			}
+			if !deleted && slices.Contains(d.users["original"].Groups, "overseas_access") {
+				t.Fatal("did not settle original account")
+			}
+			if slices.Contains(d.users["replacement"].Groups, "overseas_access") {
+				t.Fatal("transferred prior grant")
+			}
+			d.writes = nil
+			event.ID = "new"
+			if err := db.UpsertIntent(ctx, event, now); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := service.ReconcileDue(ctx); err != nil || !slices.Contains(d.writes, "replacement+overseas-access") {
+				t.Fatalf("new account grant: %v writes=%v", err, d.writes)
+			}
+			if deleted {
+				// Restoring the original account must not disturb the new grant.
+				original.UserPrincipalName = "restored@example.invalid"
+				d.users["original"] = original
+				if _, err := service.ReconcileSubject(ctx, original.ID); err != nil || slices.Contains(d.users["original"].Groups, "overseas_access") || !slices.Contains(d.users["replacement"].Groups, "overseas_access") {
+					t.Fatalf("restore: %v writes=%v", err, d.writes)
+				}
+			}
+		})
+	}
+}
+
+func TestMembershipReadCrossesExpiry(t *testing.T) {
+	ctx := t.Context()
+	db := testdb.Open(t)
+	now := time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
+	event := intent.Intent{Source: "travel", ID: "one", Subject: "traveller@example.invalid", StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Second)}
+	d := &directoryAccounts{users: map[string]domain.User{
+		"original": {Present: true, ID: "original", UserPrincipalName: event.Subject, Groups: []string{"staff", "home_access"}},
+	}, beforeRead: func() { now = event.EndsAt }}
+	service, err := New(loadTestConfig(t), db, d, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service.now = func() time.Time { return now }
+	if err := db.UpsertIntent(ctx, event, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.ReconcileDue(ctx); err != nil || len(d.writes) != 0 {
+		t.Fatalf("expired grant: %v writes=%v", err, d.writes)
+	}
+	if state, err := db.GetState(ctx, event.Subject); err != nil || state.NextTransitionAt != nil {
+		t.Fatalf("expired state: %+v, %v", state, err)
+	}
 }
