@@ -1,5 +1,14 @@
 # Changelog
 
+## [4.0.3](https://github.com/woodleighschool/metabasis/compare/v4.0.2...v4.0.3) (2026-12-26)
+
+
+### Bug Fixes
+
+* **go:** update module cel.dev/cel-go (v0.33.4 → v0.33.5) ([#241](https://github.com/woodleighschool/metabasis/issues/241)) ([8310ede](https://github.com/woodleighschool/metabasis/commit/8310edecf99043d68e8b84a4a96873b121dda41b))
+* **go:** update module github.com/jackc/pgx/v5 (v5.13.0 → v5.14.0) ([#248](https://github.com/woodleighschool/metabasis/issues/248)) ([9bb7e77](https://github.com/woodleighschool/metabasis/commit/9bb7e77778d5f9d13c2e5e9915c6c79d4488e79c))
+* **go:** update module github.com/mattn/go-runewidth (v0.0.33 → v0.0.34) ([#247](https://github.com/woodleighschool/metabasis/issues/247)) ([4065995](https://github.com/woodleighschool/metabasis/commit/4065995d127a5e5f76f9dce8d43732115132c150))
+
 ## [4.0.2](https://github.com/woodleighschool/metabasis/compare/v4.0.1...v4.0.2) (2026-12-17)
 
 
