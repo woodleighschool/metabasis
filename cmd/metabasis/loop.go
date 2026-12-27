@@ -63,7 +63,11 @@ func runCycle(
 		case result.Error != "":
 			logger.WarnContext(ctx, "subject reconciliation failed", append(attributes, "error", result.Error)...)
 		case result.Plan != nil && result.Plan.SkipReason != "":
-			logger.InfoContext(ctx, "subject skipped", "subject", result.Subject, "reason", result.Plan.SkipReason)
+			level := slog.LevelInfo
+			if !result.Plan.User.Present && result.Plan.NextTransition != nil {
+				level = slog.LevelWarn
+			}
+			logger.Log(ctx, level, "subject skipped", "subject", result.Subject, "reason", result.Plan.SkipReason)
 		case len(result.AddedGroups) != 0 || len(result.RemovedGroups) != 0:
 			logger.InfoContext(ctx, "subject reconciled", attributes...)
 		default:

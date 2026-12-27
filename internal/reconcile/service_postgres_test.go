@@ -673,6 +673,71 @@ func TestUPNReassignmentNeverTransfersAnOutstandingGrant(t *testing.T) {
 	}
 }
 
+func TestSettledTripCannotManageTheNextUPNOwner(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	db := testdb.Open(t)
+	now := time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
+	trip := intent.Intent{Source: "travel", ID: "old", Subject: "staff@example.invalid", StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour)}
+	d := &directoryAccounts{users: map[string]domain.User{
+		"original": {Present: true, ID: "original", UserPrincipalName: trip.Subject, Groups: []string{"staff", "home_access"}},
+	}}
+	service, err := New(loadTestConfig(t), db, d, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service.now = func() time.Time { return now }
+	deliver := func(event intent.Intent) {
+		t.Helper()
+		if err := db.UpsertIntent(ctx, event, now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := service.ReconcileDue(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deliver(trip)
+	if !slices.Contains(d.users["original"].Groups, "overseas_access") {
+		t.Fatal("original trip did not grant access")
+	}
+	now = trip.EndsAt
+	if _, err := service.ReconcileDue(ctx); err != nil || slices.Contains(d.users["original"].Groups, "overseas_access") {
+		t.Fatalf("original trip did not settle: %v", err)
+	}
+
+	original := d.users["original"]
+	original.UserPrincipalName = "renamed@example.invalid"
+	d.users["original"] = original
+	d.users["replacement"] = domain.User{Present: true, ID: "replacement", UserPrincipalName: trip.Subject, Groups: []string{"staff", "overseas_access"}}
+	d.writes = nil
+	if results, err := service.ReconcileAll(ctx); err != nil || len(results) != 0 {
+		t.Fatalf("startup revisited settled trips: %+v, %v", results, err)
+	}
+	if _, err := service.ReconcileSubject(ctx, trip.Subject); err != nil {
+		t.Fatal(err)
+	}
+	trip.Cancelled = true
+	plan, err := service.PlanEvent(ctx, trip)
+	if err != nil || plan.User.Present || len(plan.Intents) != 1 || plan.Intents[0].Phase != intent.PhaseCancelled || plan.SkipReason == "" {
+		t.Fatalf("late cancellation plan = %+v, err %v", plan, err)
+	}
+	deliver(trip)
+	if len(d.writes) != 0 {
+		t.Fatalf("old trip changed the replacement account: %v", d.writes)
+	}
+
+	// The replacement's own trip can still use the same name.
+	deliver(intent.Intent{Source: "travel", ID: "new", Subject: trip.Subject, StartsAt: now, EndsAt: now.Add(time.Hour)})
+	if !slices.Equal(d.writes, []string{"replacement+overseas-mfa"}) {
+		t.Fatalf("replacement grant: %v", d.writes)
+	}
+	d.writes = nil
+	now = now.Add(time.Hour)
+	if _, err := service.ReconcileDue(ctx); err != nil || !slices.Equal(d.writes, []string{"replacement+home-access", "replacement-overseas-access"}) {
+		t.Fatalf("replacement settlement: %v writes=%v", err, d.writes)
+	}
+}
+
 func TestMembershipReadCrossesExpiry(t *testing.T) {
 	ctx := t.Context()
 	db := testdb.Open(t)

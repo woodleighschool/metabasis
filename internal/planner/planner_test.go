@@ -60,7 +60,7 @@ func TestBuildSettledAssertionsPreserveUnmentionedStaffGroup(t *testing.T) {
 	plan, err := Build(cfg, domain.User{
 		Present: true,
 		Groups:  []string{"staff", "overseas_access", "overseas_mfa"},
-	}, Subject{Intents: intents}, now)
+	}, Subject{Intents: intents, SettlementPending: true}, now)
 	if err != nil {
 		t.Fatalf("Build() error = %v", err)
 	}
@@ -158,7 +158,7 @@ func TestBuildAppliesTravelMembershipContract(t *testing.T) {
 			plan, err := Build(
 				testConfig(t),
 				domain.User{Present: true, Groups: test.userGroups},
-				Subject{Name: accepted.Subject, Intents: []intent.Intent{accepted}},
+				Subject{Name: accepted.Subject, Intents: []intent.Intent{accepted}, SettlementPending: true},
 				now,
 			)
 			if err != nil {

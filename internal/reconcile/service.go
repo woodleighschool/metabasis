@@ -123,7 +123,7 @@ func (s *Service) ReconcileSubject(ctx context.Context, subject string) (result 
 	nextTransition = nextTransitionAt(intents, started)
 	done(nil, "detail", count(len(intents), "intent"))
 	done = s.stage(ctx, "Resolving identity", "subject", subject)
-	user, related, err := s.resolve(ctx, subjectSession, state, intents)
+	user, policy, err := s.resolve(ctx, subjectSession, state, intents)
 	if err != nil {
 		return result, s.recordFailure(ctx, subjectSession, state, started, nextTransition, err)
 	}
@@ -132,9 +132,7 @@ func (s *Service) ReconcileSubject(ctx context.Context, subject string) (result 
 	// A transition can pass while Graph or another alias holds up the read.
 	started = s.now().UTC()
 	nextTransition = nextTransitionAt(intents, started)
-	plan, err := planner.Build(s.config, user, planner.Subject{
-		Name: subject, Intents: append(intents, related...), SettlementPending: state.ManagedIdentity != "",
-	}, started)
+	plan, err := planner.Build(s.config, user, policy, started)
 	if err != nil {
 		return result, s.recordFailure(ctx, subjectSession, state, started, nextTransition, err)
 	}
@@ -179,20 +177,27 @@ func (s *Service) ReconcileSubject(ctx context.Context, subject string) (result 
 	return result, nil
 }
 
-func (s *Service) resolve(ctx context.Context, session *store.SubjectSession, state store.State, intents []intent.Intent) (domain.User, []intent.Intent, error) {
-	if len(intents) == 0 && state.ManagedIdentity == "" {
-		return domain.User{}, nil, nil
+func (s *Service) resolve(ctx context.Context, session *store.SubjectSession, state store.State, intents []intent.Intent) (domain.User, planner.Subject, error) {
+	// A first delivery may already be expired. Once the account is released,
+	// history alone must never resolve a potentially reassigned name.
+	policy := planner.Subject{
+		Name: state.Subject, Intents: intents,
+		SettlementPending: state.ManagedIdentity != "" || state.LastSuccessAt == nil && len(intents) != 0,
+	}
+	if !policy.SettlementPending && nextTransitionAt(intents, s.now().UTC()) == nil {
+		return domain.User{}, policy, nil
 	}
 	user, err := s.account(ctx, state, intents)
 	if err != nil || !user.Present {
-		return user, nil, err
+		return user, policy, err
 	}
 	related, err := session.LockAccount(ctx, user.ID, user.UserPrincipalName)
 	if err != nil {
-		return domain.User{}, nil, err
+		return domain.User{}, policy, err
 	}
+	policy.Intents = append(policy.Intents, related...)
 	user.Groups, err = s.directory.Groups(ctx, user.ID, s.config.Identity.Groups)
-	return user, related, err
+	return user, policy, err
 }
 
 func (s *Service) account(ctx context.Context, state store.State, intents []intent.Intent) (domain.User, error) {
@@ -274,16 +279,17 @@ func (s *Service) preview(ctx context.Context, event intent.Intent, remove bool)
 	}
 	done(nil)
 	done = s.stage(ctx, "Resolving identity")
-	user, related, err := s.resolve(ctx, subjectSession, state, intents)
+	user, policy, err := s.resolve(ctx, subjectSession, state, intents)
 	if err != nil {
 		return planner.Plan{}, err
 	}
 	done(nil)
 	done = s.stage(ctx, "Planning memberships")
-	intents = append(intents, slices.DeleteFunc(related, sameEvent)...)
-	return planner.Build(s.config, user, planner.Subject{
-		Name: event.Subject, Intents: intents, SettlementPending: state.ManagedIdentity != "",
-	}, s.now().UTC())
+	// A reassigned event can still appear under its former alias in storage.
+	policy.Intents = slices.DeleteFunc(policy.Intents, func(i intent.Intent) bool {
+		return i.Subject != event.Subject && sameEvent(i)
+	})
+	return planner.Build(s.config, user, policy, s.now().UTC())
 }
 
 // NextWake returns the next persisted phase boundary or retry time.

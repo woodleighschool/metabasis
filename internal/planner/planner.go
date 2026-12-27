@@ -81,15 +81,17 @@ func Build(cfg *config.Config, user domain.User, subject Subject, now time.Time)
 		}
 	}
 
-	if len(subject.Intents) != 0 || subject.SettlementPending {
-		plan.State = StateSettled
-	}
 	slices.SortFunc(plan.Intents, func(a, b IntentPhase) int {
 		return cmp.Or(cmp.Compare(a.Source, b.Source), cmp.Compare(a.ID, b.ID))
 	})
-	if plan.State == "" {
+	if !hasPending && !hasActive && !subject.SettlementPending {
+		if len(subject.Intents) != 0 {
+			plan.State = StateSettled
+			plan.SkipReason = "already settled"
+		}
 		return plan, nil
 	}
+	plan.State = StateSettled
 	if !user.Disabled {
 		switch {
 		case hasActive:

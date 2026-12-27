@@ -318,10 +318,12 @@ FROM intents WHERE source = $1 AND id = $2`, source, id).Scan(
 	return accepted, nil
 }
 
-// ListSubjects includes unfinished settlements even when no intents remain.
+// ListSubjects includes unfinished settlements and skips released accounts.
 func (s *Store) ListSubjects(ctx context.Context) ([]string, error) {
 	return s.listSubjectQuery(ctx, `
-SELECT subject FROM intents
+SELECT i.subject FROM intents i
+LEFT JOIN reconciliation_state r USING (subject)
+WHERE r.last_success_at IS NULL
 UNION
 SELECT subject FROM reconciliation_state
 WHERE next_transition_at IS NOT NULL OR next_retry_at IS NOT NULL OR managed_identity <> ''

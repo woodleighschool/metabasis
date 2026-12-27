@@ -85,6 +85,22 @@ func TestRunCycleLogsMembershipChangesAtInfo(t *testing.T) {
 	}
 }
 
+func TestMissingUserWarnsOnlyWhileATripIsOutstanding(t *testing.T) {
+	t.Parallel()
+	boundary := time.Now().Add(time.Hour)
+	reconcileSubjects := func(context.Context) ([]reconcile.Result, error) {
+		return []reconcile.Result{
+			{Subject: "typo@example.invalid", Plan: &planner.Plan{SkipReason: "Entra user not found", NextTransition: &boundary}},
+			{Subject: "former@example.invalid", Plan: &planner.Plan{SkipReason: "Entra user not found"}},
+		}, nil
+	}
+	var output bytes.Buffer
+	runCycle(t.Context(), reconcileSubjects, slog.New(slog.NewJSONHandler(&output, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	if records := decodeLoopLogRecords(t, output.Bytes()); len(records) != 1 || records[0].Level != "WARN" || !strings.Contains(output.String(), "typo@example.invalid") {
+		t.Fatalf("warnings: %s", output.String())
+	}
+}
+
 func TestShutdownRetainsCompletedMembershipChanges(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()

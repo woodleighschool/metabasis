@@ -158,6 +158,9 @@ Each configured webhook source uses bearer authentication. Repeated `(source, id
 
 The first matching CEL rule applies to a subject. The service selects one aggregate state across all known intents: active takes precedence over pending, while settled means every known intent has ended or was cancelled. A subject with no intents has no assertions once settlement succeeds.
 
+After settlement, ended and cancelled trips remain in the intent list. They
+no longer trigger membership changes, even if the UPN changes owners.
+
 Metabasis follows the Entra object ID through settlement. Intents under
 different names for the same managed account contribute to the same policy.
 Prefer the object ID in webhooks. If a UPN changes owners during a trip,
@@ -165,8 +168,9 @@ Metabasis refuses to transfer access. Correct or delete the outstanding
 intent and resubmit with the intended account's object ID. After a name is
 reused, any skipped cleanup remains addressable by the former object ID.
 
-A disabled account uses the settled policy. A missing user is skipped and
-clears any previous failure. Both keep their next intent boundary. If the
+A disabled account uses the settled policy. A missing user clears any previous
+failure. The service logs a warning for a missing user with a pending or active
+trip. Both cases keep their next intent boundary. If the
 account is missing or no rule matches at settlement, the service retains
 the binding without retrying. Restore the account or rule, then run
 `apply --subject` with the original subject. Membership lookup failures,
