@@ -1,4 +1,8 @@
+min_version = "2026.12.20"
+
 [tools]
+postgres = "19"
+pitchfork = "2.41.0"
 go = "1.27.5"
 "go:github.com/google/go-licenses/v2" = "v2.0.1"
 "go:golang.org/x/vuln/cmd/govulncheck" = "v1.11.0"
@@ -11,6 +15,12 @@ arbitre = "v3.2.0"
 experimental = true
 pin = true
 lockfile = true
+
+[daemons.postgres]
+preset = "postgres"
+version = "19"
+port = "auto"
+options.database = "metabasis"
 
 [task_config]
 includes = [
@@ -26,6 +36,8 @@ description = "Config schema"
 run = "go generate ./internal/config"
 
 [tasks.test-postgres]
+daemons = [{ name = "postgres", stop = "after" }]
+env.METABASIS_TEST_DATABASE_URL = "{{ env.DATABASE_URL }}"
 run = [
   "go vet -tags=postgres ./...",
   "go test -race -count=1 -tags=postgres ./...",

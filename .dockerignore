@@ -5,6 +5,8 @@ Dockerfile.dockerignore
 
 .env
 .env.*
+.mise.local.toml
+.mise.local.lock
 
 /metabasis
 /bin/

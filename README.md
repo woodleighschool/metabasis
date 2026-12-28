@@ -18,16 +18,15 @@ Download a [release](https://github.com/woodleighschool/metabasis/releases/lates
 
 ### Docker Compose
 
-Use the [Compose example](https://github.com/woodleighschool/metabasis/blob/main/docker-compose.yml) with a test tenant. The service changes Entra group memberships. For [local tests](#-development), PostgreSQL alone is enough.
+Use the [Compose example](https://github.com/woodleighschool/metabasis/blob/main/docker-compose.yml) with a test tenant. The service changes Entra group memberships. For [local tests](#-development), mise starts PostgreSQL without tenant access.
 
-In the checkout, copy the example and create an environment file.
+Copy the example policy and supply its referenced variables to the Compose process through your secret manager.
 
 ```bash
 cp config.example.yaml config.yaml
-touch .env
 ```
 
-Set the `${...}` values from `config.yaml` in `.env`. Compose supplies the database URL. Validate the policy before starting PostgreSQL and the webhook service.
+Compose supplies the database URL. Validate the policy before starting PostgreSQL and the webhook service.
 
 ```bash
 docker compose run --rm --no-deps metabasis validate
@@ -154,11 +153,9 @@ If the database query fails, `/metrics` remains available. `metabasis_state_coll
 
 ## 🧑‍💻 Development
 
-Run the PostgreSQL suite with synthetic identities and local HTTP servers. It creates temporary databases and needs no Graph credentials.
+Run the PostgreSQL suite with synthetic identities and local HTTP servers. The tests create temporary databases. Mise reuses a running PostgreSQL server or starts one for the test run. No Graph credentials are needed.
 
 ```bash
 mise install
-docker compose up -d --wait postgres
-METABASIS_TEST_DATABASE_URL='postgres://metabasis:metabasis@localhost:5432/postgres?sslmode=disable' \
-  mise run test-postgres
+mise run test-postgres
 ```

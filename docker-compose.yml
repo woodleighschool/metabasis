@@ -36,8 +36,6 @@ services:
       POSTGRES_USER: metabasis
       POSTGRES_PASSWORD: metabasis
       POSTGRES_DB: metabasis
-    ports:
-      - "${POSTGRES_PORT:-5432}:5432"
     volumes:
       - postgres-data:/var/lib/postgresql
     healthcheck:
