@@ -263,3 +263,50 @@ func TestLoadRejectsAmbiguousOverlay(t *testing.T) {
 		}
 	}
 }
+
+func TestDatabaseLimits(t *testing.T) {
+	t.Parallel()
+	base := writeConfig(t, "base.yaml", validConfig)
+	env := map[string]string{"CLIENT_SECRET": "secret"}
+	cfg, err := load([]string{base}, env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Database.MaxConnections != 10 {
+		t.Errorf("default maximum connections = %d", cfg.Database.MaxConnections)
+	}
+	zero := writeConfig(t, "zero.yaml", "database:\n  max_connections: 0\n  min_connections: 0\n")
+	if _, err := load([]string{base, zero}, env); err == nil || !strings.Contains(err.Error(), "max_connections") {
+		t.Errorf("zero maximum from YAML: %v", err)
+	}
+	env["METABASIS_DATABASE_MAX_CONNECTIONS"] = "3"
+	cfg, err = load([]string{base, zero}, env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Database.MaxConnections != 3 || cfg.Database.MinConnections != 0 {
+		t.Errorf("connection limits = %d to %d", cfg.Database.MinConnections, cfg.Database.MaxConnections)
+	}
+	env["METABASIS_DATABASE_MAX_CONNECTIONS"] = "0"
+	if _, err := load([]string{base}, env); err == nil || !strings.Contains(err.Error(), "max_connections") {
+		t.Errorf("zero maximum from environment: %v", err)
+	}
+}
+
+func TestNullOverlayDoesNotResetInterval(t *testing.T) {
+	t.Parallel()
+	base := writeConfig(t, "base.yaml", validConfig)
+	overlay := writeConfig(t, "overlay.yaml", "reconcile:\n  poll_interval: null\n")
+	if _, err := load([]string{base, overlay}, map[string]string{"CLIENT_SECRET": "secret"}); err == nil || !strings.Contains(err.Error(), "poll_interval") {
+		t.Fatalf("null poll interval: %v", err)
+	}
+}
+
+func TestRejectsNullListItem(t *testing.T) {
+	t.Parallel()
+	data := strings.Replace(validConfig, "[student-group]", "[student-group, null]", 1)
+	path := writeConfig(t, "policy.yaml", data)
+	if _, err := load([]string{path}, map[string]string{"CLIENT_SECRET": "secret"}); err == nil || !strings.Contains(err.Error(), "list item") {
+		t.Fatalf("null list item: %v", err)
+	}
+}

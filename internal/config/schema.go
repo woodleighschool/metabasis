@@ -82,36 +82,22 @@ type Reconcile struct {
 	RetryMax     Duration `yaml:"retry_max,omitempty"     env:"RETRY_MAX"`
 }
 
-func (c *Config) applyDefaults() {
-	if c.LogLevel == "" {
-		c.LogLevel = "info"
-	}
-	if c.Listen == "" {
-		c.Listen = ":8080"
-	}
-	if c.MetricsListen == "" {
-		c.MetricsListen = ":8081"
-	}
-	if c.Database.MaxConnections == 0 {
-		c.Database.MaxConnections = 10
-	}
-	if !c.Database.MaxConnLifetime.set {
-		c.Database.MaxConnLifetime.Duration = 30 * time.Minute
-	}
-	if !c.Database.MaxConnIdleTime.set {
-		c.Database.MaxConnIdleTime.Duration = 5 * time.Minute
-	}
-	if !c.Database.HealthCheckPeriod.set {
-		c.Database.HealthCheckPeriod.Duration = time.Minute
-	}
-	if !c.Reconcile.PollInterval.set {
-		c.Reconcile.PollInterval.Duration = time.Minute
-	}
-	if !c.Reconcile.RetryInitial.set {
-		c.Reconcile.RetryInitial.Duration = 30 * time.Second
-	}
-	if !c.Reconcile.RetryMax.set {
-		c.Reconcile.RetryMax.Duration = 15 * time.Minute
+func defaultConfig() Config {
+	return Config{
+		LogLevel:      "info",
+		Listen:        ":8080",
+		MetricsListen: ":8081",
+		Database: Database{
+			MaxConnections:    10,
+			MaxConnLifetime:   Duration{30 * time.Minute},
+			MaxConnIdleTime:   Duration{5 * time.Minute},
+			HealthCheckPeriod: Duration{time.Minute},
+		},
+		Reconcile: Reconcile{
+			PollInterval: Duration{time.Minute},
+			RetryInitial: Duration{30 * time.Second},
+			RetryMax:     Duration{15 * time.Minute},
+		},
 	}
 }
 

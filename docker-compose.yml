@@ -2,13 +2,10 @@
 services:
   metabasis:
     image: ghcr.io/woodleighschool/metabasis:rolling
-    # Uncomment below to build local source.
-    # build:
-    #   context: .
-    #   dockerfile: Dockerfile
-    # pull_policy: build
     restart: unless-stopped
     environment:
+      METABASIS_LISTEN: :8080
+      METABASIS_METRICS_LISTEN: :8081
       METABASIS_DATABASE_URL: postgres://metabasis:metabasis@postgres:5432/metabasis?sslmode=disable
       MICROSOFT_TENANT_ID: ${MICROSOFT_TENANT_ID}
       MICROSOFT_CLIENT_ID: ${MICROSOFT_CLIENT_ID}
@@ -21,8 +18,8 @@ services:
       ENTRA_ENABLE_MFA_GROUP_ID: ${ENTRA_ENABLE_MFA_GROUP_ID}
       ENTRA_FORCE_MFA_GROUP_ID: ${ENTRA_FORCE_MFA_GROUP_ID}
     ports:
-      - "${METABASIS_PORT:-8080}:8080"
-      - "${METABASIS_METRICS_PORT:-8081}:8081"
+      - "${METABASIS_LISTEN:-127.0.0.1:8080}:8080"
+      - "${METABASIS_METRICS_LISTEN:-127.0.0.1:8081}:8081"
     volumes:
       - ./config.yaml:/config.yaml:ro
     depends_on:

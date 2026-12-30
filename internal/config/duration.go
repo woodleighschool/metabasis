@@ -11,8 +11,6 @@ import (
 // Duration is a configuration duration parsed with time.ParseDuration.
 type Duration struct {
 	time.Duration
-
-	set bool
 }
 
 // UnmarshalYAML parses a Go duration string.
@@ -31,6 +29,5 @@ func (d *Duration) UnmarshalText(text []byte) error {
 		return fmt.Errorf("invalid duration, expected a value such as 5m")
 	}
 	d.Duration = parsed
-	d.set = true
 	return nil
 }
