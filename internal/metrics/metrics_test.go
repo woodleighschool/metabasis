@@ -28,9 +28,10 @@ func (r fakeStateReader) CollectMetrics(context.Context, time.Time) (store.Metri
 func TestStateCollectorEmitsEveryPhaseIncludingZero(t *testing.T) {
 	t.Parallel()
 	collector := newStateCollector(fakeStateReader{snapshot: store.MetricsSnapshot{
-		ActiveIntentCount:  2,
-		FailedSubjectCount: 1,
-		DueSubjectCount:    3,
+		ActiveIntentCount:     2,
+		FailedSubjectCount:    1,
+		DueSubjectCount:       3,
+		ManualSettlementCount: 2,
 	}}, slog.New(slog.DiscardHandler))
 	want := `
 # HELP metabasis_intents Current persisted intents by temporal phase.
@@ -39,6 +40,9 @@ metabasis_intents{phase="active"} 2
 metabasis_intents{phase="cancelled"} 0
 metabasis_intents{phase="ended"} 0
 metabasis_intents{phase="pending"} 0
+# HELP metabasis_manual_settlements Account bindings with no scheduled transition or retry.
+# TYPE metabasis_manual_settlements gauge
+metabasis_manual_settlements 2
 # HELP metabasis_reconciliation_due_subjects Subjects currently due for reconciliation.
 # TYPE metabasis_reconciliation_due_subjects gauge
 metabasis_reconciliation_due_subjects 3
@@ -53,6 +57,7 @@ metabasis_state_collection_success 1
 		collector,
 		strings.NewReader(want),
 		"metabasis_intents",
+		"metabasis_manual_settlements",
 		"metabasis_reconciliation_due_subjects",
 		"metabasis_reconciliation_failed_subjects",
 		"metabasis_state_collection_success",
@@ -77,6 +82,7 @@ metabasis_state_collection_success 0
 		collector,
 		strings.NewReader(want),
 		"metabasis_intents",
+		"metabasis_manual_settlements",
 		"metabasis_reconciliation_due_subjects",
 		"metabasis_reconciliation_failed_subjects",
 		"metabasis_state_collection_success",

@@ -58,6 +58,7 @@ func newRootCommand() (*cobra.Command, *commandOutput) {
 		c.planCommand(),
 		c.runCommand(),
 		c.intentsCommand(),
+		c.settlementsCommand(),
 		c.applyCommand(),
 		newSchemaCommand(),
 		newVersionCommand(),
@@ -222,6 +223,29 @@ func runService(
 		runErr = errors.Join(runErr, fmt.Errorf("stop reconciler: %w", shutdownCtx.Err()))
 	}
 	return runErr
+}
+
+func (c *cli) settlementsCommand() *cobra.Command {
+	var jsonOutput bool
+	command := &cobra.Command{
+		Use:   "settlements",
+		Short: "List account bindings awaiting manual cleanup",
+		Args:  cobra.NoArgs,
+		RunE: func(command *cobra.Command, _ []string) error {
+			application, err := c.buildOperationalApp(command, false)
+			if err != nil {
+				return err
+			}
+			defer application.Close()
+			rows, err := application.Store.ListManualSettlements(command.Context())
+			if err != nil {
+				return err
+			}
+			return writeSettlements(command.OutOrStdout(), jsonOutput, rows)
+		},
+	}
+	command.Flags().BoolVar(&jsonOutput, "json", false, "Write one JSON report")
+	return command
 }
 
 func (c *cli) intentsCommand() *cobra.Command {

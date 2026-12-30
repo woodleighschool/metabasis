@@ -49,12 +49,13 @@ type Store struct {
 
 // MetricsSnapshot is the current persisted state exported to Prometheus.
 type MetricsSnapshot struct {
-	PendingIntentCount   int64
-	ActiveIntentCount    int64
-	EndedIntentCount     int64
-	CancelledIntentCount int64
-	FailedSubjectCount   int64
-	DueSubjectCount      int64
+	PendingIntentCount    int64
+	ActiveIntentCount     int64
+	EndedIntentCount      int64
+	CancelledIntentCount  int64
+	FailedSubjectCount    int64
+	DueSubjectCount       int64
+	ManualSettlementCount int64
 }
 
 // SubjectSession holds one subject's advisory lock and its owning PostgreSQL connection.
@@ -318,6 +319,25 @@ FROM intents WHERE source = $1 AND id = $2`, source, id).Scan(
 	return accepted, nil
 }
 
+// ManualSettlement identifies an account still bound after its last scheduled action.
+type ManualSettlement struct {
+	Subject         string    `json:"subject"`
+	ManagedIdentity string    `json:"managed_identity"`
+	UpdatedAt       time.Time `json:"updated_at"`
+}
+
+const manualSettlement = "managed_identity <> '' AND next_transition_at IS NULL AND next_retry_at IS NULL"
+
+// ListManualSettlements returns bindings without an automatic retry or transition.
+func (s *Store) ListManualSettlements(ctx context.Context) ([]ManualSettlement, error) {
+	rows, err := s.pool.Query(ctx, `SELECT subject, managed_identity, updated_at
+FROM reconciliation_state WHERE `+manualSettlement+` ORDER BY subject`)
+	if err != nil {
+		return nil, fmt.Errorf("list manual settlements: %w", err)
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[ManualSettlement])
+}
+
 // ListSubjects includes unfinished settlements and skips released accounts.
 func (s *Store) ListSubjects(ctx context.Context) ([]string, error) {
 	return s.listSubjectQuery(ctx, `
@@ -485,7 +505,8 @@ SELECT
         SELECT subject
         FROM reconciliation_state
         WHERE next_transition_at <= $1 OR next_retry_at <= $1
-    ) AS due)
+    ) AS due),
+    (SELECT COUNT(*) FROM reconciliation_state WHERE `+manualSettlement+`)
 FROM intents`, now).Scan(
 		&snapshot.PendingIntentCount,
 		&snapshot.ActiveIntentCount,
@@ -493,6 +514,7 @@ FROM intents`, now).Scan(
 		&snapshot.CancelledIntentCount,
 		&snapshot.FailedSubjectCount,
 		&snapshot.DueSubjectCount,
+		&snapshot.ManualSettlementCount,
 	)
 	if err != nil {
 		return MetricsSnapshot{}, fmt.Errorf("collect metrics state: %w", err)

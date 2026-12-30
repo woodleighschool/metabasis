@@ -114,12 +114,13 @@ type stateReader interface {
 }
 
 type stateCollector struct {
-	state             stateReader
-	logger            *slog.Logger
-	intentDesc        *prometheus.Desc
-	failedSubjectDesc *prometheus.Desc
-	dueSubjectDesc    *prometheus.Desc
-	successDesc       *prometheus.Desc
+	state                stateReader
+	logger               *slog.Logger
+	intentDesc           *prometheus.Desc
+	failedSubjectDesc    *prometheus.Desc
+	dueSubjectDesc       *prometheus.Desc
+	manualSettlementDesc *prometheus.Desc
+	successDesc          *prometheus.Desc
 }
 
 func newStateCollector(state stateReader, logger *slog.Logger) *stateCollector {
@@ -141,6 +142,11 @@ func newStateCollector(state stateReader, logger *slog.Logger) *stateCollector {
 			"Subjects currently due for reconciliation.",
 			nil, nil,
 		),
+		manualSettlementDesc: prometheus.NewDesc(
+			"metabasis_manual_settlements",
+			"Account bindings with no scheduled transition or retry.",
+			nil, nil,
+		),
 		successDesc: prometheus.NewDesc(
 			"metabasis_state_collection_success",
 			"Whether the latest scrape collected persisted application state.",
@@ -153,6 +159,7 @@ func (c *stateCollector) Describe(descriptions chan<- *prometheus.Desc) {
 	descriptions <- c.intentDesc
 	descriptions <- c.failedSubjectDesc
 	descriptions <- c.dueSubjectDesc
+	descriptions <- c.manualSettlementDesc
 	descriptions <- c.successDesc
 }
 
@@ -175,5 +182,6 @@ func (c *stateCollector) Collect(values chan<- prometheus.Metric) {
 		values <- prometheus.MustNewConstMetric(c.intentDesc, prometheus.GaugeValue, float64(count), phase)
 	}
 	values <- prometheus.MustNewConstMetric(c.failedSubjectDesc, prometheus.GaugeValue, float64(snapshot.FailedSubjectCount))
+	values <- prometheus.MustNewConstMetric(c.manualSettlementDesc, prometheus.GaugeValue, float64(snapshot.ManualSettlementCount))
 	values <- prometheus.MustNewConstMetric(c.dueSubjectDesc, prometheus.GaugeValue, float64(snapshot.DueSubjectCount))
 }

@@ -556,6 +556,13 @@ func TestDeletingPartiallyAppliedIntentWhileAccountUnavailable(t *testing.T) {
 	if err != nil || state.LastError != "" || state.NextRetryAt != nil || state.NextTransitionAt != nil || state.ManagedIdentity != "original" {
 		t.Fatalf("skipped cleanup state = %+v, err %v", state, err)
 	}
+	manual, err := db.ListManualSettlements(ctx)
+	if err != nil || len(manual) != 1 || manual[0].Subject != event.Subject || manual[0].ManagedIdentity != "original" {
+		t.Fatalf("manual settlements = %+v, err %v", manual, err)
+	}
+	if counts, err := db.CollectMetrics(ctx, now); err != nil || counts.ManualSettlementCount != 1 {
+		t.Fatalf("manual count = %d, err %v", counts.ManualSettlementCount, err)
+	}
 	d.user = domain.User{Present: true, ID: "original", Groups: []string{"overseas_access", "home_access"}}
 	unmatched, err := service().ReconcileSubject(ctx, event.Subject)
 	if err != nil || unmatched.Plan.SkipReason == "" || len(d.removed) != 0 {
@@ -565,6 +572,9 @@ func TestDeletingPartiallyAppliedIntentWhileAccountUnavailable(t *testing.T) {
 	repaired, err := service().ReconcileSubject(ctx, event.Subject)
 	if err != nil || !slices.Equal(repaired.RemovedGroups, []string{"overseas_access"}) || d.resolved != "original" {
 		t.Fatalf("restored account = %+v, lookup %q, err %v", repaired, d.resolved, err)
+	}
+	if counts, err := db.CollectMetrics(ctx, now); err != nil || counts.ManualSettlementCount != 0 {
+		t.Fatalf("manual count after repair = %d, err %v", counts.ManualSettlementCount, err)
 	}
 }
 

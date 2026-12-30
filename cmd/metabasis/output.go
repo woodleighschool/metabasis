@@ -149,6 +149,26 @@ func noChangeReason(plan planner.Plan) string {
 	}
 }
 
+func writeSettlements(writer io.Writer, jsonOutput bool, rows []store.ManualSettlement) error {
+	if jsonOutput {
+		return writeJSON(writer, map[string]any{"settlements": rows})
+	}
+	if len(rows) == 0 {
+		_, err := fmt.Fprintln(writer, "No accounts awaiting manual cleanup.")
+		return err
+	}
+	table := tabwriter.NewWriter(writer, 0, 4, 2, ' ', 0)
+	if _, err := fmt.Fprintln(table, "SUBJECT\tENTRA OBJECT ID\tUPDATED"); err != nil {
+		return err
+	}
+	for _, row := range rows {
+		if _, err := fmt.Fprintf(table, "%s\t%s\t%s\n", reportText(row.Subject), reportText(row.ManagedIdentity), row.UpdatedAt.Format(time.RFC3339)); err != nil {
+			return err
+		}
+	}
+	return table.Flush()
+}
+
 func writeIntents(writer io.Writer, jsonOutput bool, intents []intent.Intent, now time.Time) error {
 	if jsonOutput {
 		type listedIntent struct {

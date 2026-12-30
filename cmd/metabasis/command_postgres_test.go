@@ -53,6 +53,19 @@ rules:
 	if err != nil {
 		t.Fatalf("store.Open() error = %v", err)
 	}
+	settlements, _ := newRootCommand()
+	settlements.SetArgs([]string{"settlements", "--config", configPath, "--json"})
+	var output bytes.Buffer
+	settlements.SetOut(&output)
+	if err := settlements.ExecuteContext(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	var report struct {
+		Settlements []store.ManualSettlement
+	}
+	if err := json.Unmarshal(output.Bytes(), &report); err != nil || report.Settlements == nil || len(report.Settlements) != 0 {
+		t.Fatalf("empty settlements = %s, err %v", output.String(), err)
+	}
 	emptyCommand, _ := newRootCommand()
 	emptyCommand.SetArgs([]string{"intents", "list", "--config", configPath, "--json"})
 	var emptyOutput bytes.Buffer
@@ -132,7 +145,6 @@ rules:
 	if _, err := store.GetIntent(t.Context(), "freshservice", "SR-1"); err == nil || !strings.Contains(err.Error(), "not found") {
 		t.Fatalf("deleted intent lookup = %v", err)
 	}
-
 }
 
 func testDatabaseURL(t *testing.T) string {

@@ -26,7 +26,11 @@ Copy the example policy and supply its referenced variables to the Compose proce
 cp config.example.yaml config.yaml
 ```
 
-Compose supplies the database URL. Validate the policy before starting PostgreSQL and the webhook service.
+For a local image, run `mise run container-build` and set `services.metabasis.image` to `metabasis:local` in `docker-compose.override.yml`.
+
+Compose publishes the webhook at `127.0.0.1:8080` and metrics at `127.0.0.1:8081`. Set `METABASIS_LISTEN` and `METABASIS_METRICS_LISTEN` to the host addresses and ports you need. The container listens on `:8080` and `:8081`.
+
+Compose supplies the database URL. Validate the policy before starting PostgreSQL 19 and the webhook service.
 
 ```bash
 docker compose run --rm --no-deps metabasis validate
@@ -45,21 +49,24 @@ docker compose run --rm \
 
 The binary reads `config.yaml` from the current directory by default. Export the variables in the policy and `METABASIS_DATABASE_URL` before running it.
 
-| Command                                             | Behaviour                                   |
-| --------------------------------------------------- | ------------------------------------------- |
-| `metabasis validate`                                | Validate configuration and exit             |
-| `metabasis plan --event request.json`               | Print a read-only plan for one event        |
-| `metabasis intents list`                            | Inspect accepted intents                    |
-| `metabasis intents delete freshservice SR-12345`    | Delete an intent and reconcile its subject  |
-| `metabasis apply --subject student@example.invalid` | Reconcile one stored subject now            |
-| `metabasis apply --all`                             | Reconcile every stored subject now          |
-| `metabasis run`                                     | Serve webhooks and scheduled reconciliation |
+| Command                                             | Behaviour                                                      |
+| --------------------------------------------------- | -------------------------------------------------------------- |
+| `metabasis validate`                                | Validate configuration and exit                                |
+| `metabasis plan --event request.json`               | Print a read-only plan for one event                           |
+| `metabasis intents list`                            | Inspect accepted intents                                       |
+| `metabasis intents delete freshservice SR-12345`    | Delete an intent and reconcile its subject                     |
+| `metabasis settlements`                             | List subjects and original account IDs awaiting manual cleanup |
+| `metabasis apply --subject student@example.invalid` | Reconcile one stored subject now                               |
+| `metabasis apply --all`                             | Reconcile every stored subject now                             |
+| `metabasis run`                                     | Serve webhooks and scheduled reconciliation                    |
 
 Use `--json` for a single report on stdout. Diagnostics and progress go to stderr. `--no-progress` hides progress and `NO_COLOR` disables colour.
 
 `apply` reports completed additions (`+`) and removals (`-`). On failure it lists the remaining writes. Use `apply --all --verbose` to include unchanged subjects.
 
 ## ⚙️ Configuration
+
+Leave `database.url` out of the policy when supplying `METABASIS_DATABASE_URL`. Substitution of placeholders runs before environment overrides.
 
 Repeat `--config` to apply overlays in order. Mappings merge recursively. Lists and scalar values replace earlier values. An environment placeholder must occupy a whole YAML value, e.g. `${MICROSOFT_CLIENT_SECRET}`.
 
@@ -124,7 +131,7 @@ A disabled account uses the settled policy. A missing user clears any previous
 failure. The service logs a warning for a missing user with a pending or active
 trip. Both cases keep their next intent boundary. If the
 account is missing or no rule matches at settlement, the service retains
-the binding without retrying. Restore the account or rule, then run
+the binding without retrying. `metabasis_manual_settlements` counts bindings without a scheduled transition or retry. Run `metabasis settlements` to identify them, even after the last intent is deleted. Restore the account or rule, then run
 `apply --subject` with the original subject. Membership lookup failures,
 missing groups, permission errors and unrecognised responses still fail
 reconciliation.
