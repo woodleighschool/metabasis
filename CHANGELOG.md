@@ -1,5 +1,26 @@
 # Changelog
 
+## [4.1.0](https://github.com/woodleighschool/metabasis/compare/v4.0.2...v4.1.0) (2027-01-01)
+
+
+### Features
+
+* **cli:** report managed bindings that need manual settlement ([686fd15](https://github.com/woodleighschool/metabasis/commit/686fd150b2c35e5879620ffad457594800141cbd))
+* reconcile deleted intents and report partial access changes ([e1d57b8](https://github.com/woodleighschool/metabasis/commit/e1d57b8ea0aa2ad9675738e50e918ce0c981023f))
+
+
+### Bug Fixes
+
+* **cli:** distinguish intent previews from committed deletions ([58eb6ff](https://github.com/woodleighschool/metabasis/commit/58eb6ff3aea761f55897c03e5fd75a636c6861ec))
+* **cli:** highlight report field labels ([8c93973](https://github.com/woodleighschool/metabasis/commit/8c93973ec760298fdf2bc7b88e3a57c880fa9f39))
+* **config:** validate explicit policy values and bind Compose listeners by address ([695f991](https://github.com/woodleighschool/metabasis/commit/695f991358d45eb77e8742fe108f33176bcb37ec))
+* **go:** update module cel.dev/cel-go (v0.33.4 → v0.33.5) ([#241](https://github.com/woodleighschool/metabasis/issues/241)) ([8310ede](https://github.com/woodleighschool/metabasis/commit/8310edecf99043d68e8b84a4a96873b121dda41b))
+* **go:** update module charm.land/bubbletea/v2 (v2.4.1 → v2.4.2) ([#254](https://github.com/woodleighschool/metabasis/issues/254)) ([f7e5d81](https://github.com/woodleighschool/metabasis/commit/f7e5d81212831f81ef0a03a6a20c352037daa3a9))
+* **go:** update module github.com/jackc/pgx/v5 (v5.13.0 → v5.14.0) ([#248](https://github.com/woodleighschool/metabasis/issues/248)) ([9bb7e77](https://github.com/woodleighschool/metabasis/commit/9bb7e77778d5f9d13c2e5e9915c6c79d4488e79c))
+* **go:** update module github.com/jackc/pgx/v5 (v5.14.0 → v5.14.1) ([#251](https://github.com/woodleighschool/metabasis/issues/251)) ([5df199d](https://github.com/woodleighschool/metabasis/commit/5df199d59c89dd6fd98efb3abe17939f6f3e2bd6))
+* **go:** update module github.com/mattn/go-runewidth (v0.0.33 → v0.0.34) ([#247](https://github.com/woodleighschool/metabasis/issues/247)) ([4065995](https://github.com/woodleighschool/metabasis/commit/4065995d127a5e5f76f9dce8d43732115132c150))
+* retire settled trips before a username can be reassigned ([fa52f85](https://github.com/woodleighschool/metabasis/commit/fa52f85bad791dcb7566282995d9973a24332088))
+
 ## [4.0.2](https://github.com/woodleighschool/metabasis/compare/v4.0.1...v4.0.2) (2026-12-17)
 
 
