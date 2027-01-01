@@ -2,7 +2,7 @@ min_version = "2026.12.20"
 
 [tools]
 postgres = "19"
-pitchfork = "2.41.0"
+pitchfork = "2.42.0"
 go = "1.27.5"
 "go:github.com/google/go-licenses/v2" = "v2.0.1"
 "go:golang.org/x/vuln/cmd/govulncheck" = "v1.11.0"
