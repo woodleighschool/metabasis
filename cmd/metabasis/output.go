@@ -78,23 +78,23 @@ func writePlanText(writer io.Writer, title string, event intent.Intent, plan pla
 	var text strings.Builder
 	fmt.Fprintf(&text, "%s %s\n", style.result("→", color.FgHiYellow, reportText(plan.Subject)), title)
 	if plan.User.UserPrincipalName != "" && plan.User.UserPrincipalName != plan.Subject {
-		fmt.Fprintf(&text, "  Resolved: %s\n", reportText(plan.User.UserPrincipalName))
+		fmt.Fprintln(&text, "  "+style.label("Resolved"), reportText(plan.User.UserPrincipalName))
 	}
 	if plan.User.Disabled {
 		text.WriteString("  Entra account disabled\n")
 	}
 	if plan.Rule != "" {
-		fmt.Fprintf(&text, "  Rule: %s\n", reportText(plan.Rule))
+		fmt.Fprintln(&text, "  "+style.label("Rule"), reportText(plan.Rule))
 	}
 	if plan.State != "" {
-		fmt.Fprintf(&text, "  State: %s\n", plan.State)
+		fmt.Fprintln(&text, "  "+style.label("State"), plan.State)
 	}
 	for _, accepted := range plan.Intents {
 		label := "Intent"
 		if accepted.Source == strings.TrimSpace(event.Source) && accepted.ID == strings.TrimSpace(event.ID) {
 			label = "Event"
 		}
-		fmt.Fprintf(&text, "  %s: %s/%s (%s)\n", label, reportText(accepted.Source), reportText(accepted.ID), accepted.Phase)
+		fmt.Fprintf(&text, "  %s %s/%s (%s)\n", style.label(label), reportText(accepted.Source), reportText(accepted.ID), accepted.Phase)
 	}
 	switch {
 	case plan.State == "":
@@ -102,20 +102,20 @@ func writePlanText(writer io.Writer, title string, event intent.Intent, plan pla
 	case len(plan.PresentGroups)+len(plan.AbsentGroups) == 0:
 		fmt.Fprintf(&text, "  %s\n", noChangeReason(plan))
 	default:
-		text.WriteString("  Memberships:\n")
+		fmt.Fprintln(&text, "  "+style.label("Memberships"))
 		for _, group := range plan.PresentGroups {
 			state := "already present"
 			if slices.Contains(plan.AddGroups, group) {
-				state = "absent → " + style.paint("present", color.FgHiGreen)
+				state = style.paint("absent", color.Faint) + " → " + style.paint("present", color.FgHiGreen)
 			}
-			fmt.Fprintf(&text, "    %s: %s\n", reportText(group), state)
+			fmt.Fprintln(&text, "    "+style.label(reportText(group)), state)
 		}
 		for _, group := range plan.AbsentGroups {
 			state := "already absent"
 			if slices.Contains(plan.RemoveGroups, group) {
-				state = "present → " + style.paint("absent", color.FgRed)
+				state = style.paint("present", color.Faint) + " → " + style.paint("absent", color.FgRed)
 			}
-			fmt.Fprintf(&text, "    %s: %s\n", reportText(group), state)
+			fmt.Fprintln(&text, "    "+style.label(reportText(group)), state)
 		}
 	}
 	var preserved []string
@@ -125,10 +125,10 @@ func writePlanText(writer io.Writer, title string, event intent.Intent, plan pla
 		}
 	}
 	if len(preserved) > 0 {
-		fmt.Fprintf(&text, "  Preserved: %s\n", strings.Join(preserved, ", "))
+		fmt.Fprintln(&text, "  "+style.label("Preserved"), strings.Join(preserved, ", "))
 	}
 	if plan.NextTransition != nil {
-		fmt.Fprintf(&text, "  Next transition: %s\n", plan.NextTransition.Format(time.RFC3339))
+		fmt.Fprintln(&text, "  "+style.label("Next transition"), plan.NextTransition.Format(time.RFC3339))
 	}
 	_, err := io.WriteString(writer, text.String())
 	return err
@@ -199,7 +199,7 @@ func writeIntents(writer io.Writer, jsonOutput bool, intents []intent.Intent, no
 	if err := table.Flush(); err != nil {
 		return err
 	}
-	_, err := fmt.Fprintf(writer, "\n%s %d\n", newTextStyle(writer).paint("Intents:", color.Bold), len(intents))
+	_, err := fmt.Fprintf(writer, "\n%s %d\n", newTextStyle(writer).title("Intents"), len(intents))
 	return err
 }
 
@@ -306,21 +306,21 @@ func renderSubject(style textStyle, result reconcile.Result) string {
 	if result.Error != "" {
 		fmt.Fprintf(&text, "  %s\n", style.paint(reportText(result.Error), color.FgHiRed))
 	} else if failed := result.FailedOperation; failed != nil {
-		fmt.Fprintf(&text, "  Failed: %s %s\n", reportText(failed.Action), reportText(failed.Group))
+		fmt.Fprintln(&text, "  "+style.paint("Failed:", color.FgHiRed), reportText(failed.Action), reportText(failed.Group))
 	}
 	if result.Plan != nil && status == "failed" {
-		writeOutstanding(&text, "add", result.Plan.AddGroups, result.AddedGroups, result.FailedOperation)
-		writeOutstanding(&text, "remove", result.Plan.RemoveGroups, result.RemovedGroups, result.FailedOperation)
+		writeOutstanding(&text, style, "add", result.Plan.AddGroups, result.AddedGroups, result.FailedOperation)
+		writeOutstanding(&text, style, "remove", result.Plan.RemoveGroups, result.RemovedGroups, result.FailedOperation)
 	}
 	return text.String()
 }
 
-func writeOutstanding(text *strings.Builder, action string, planned, completed []string, failed *reconcile.MembershipOperation) {
+func writeOutstanding(text *strings.Builder, style textStyle, action string, planned, completed []string, failed *reconcile.MembershipOperation) {
 	for _, group := range planned {
 		if slices.Contains(completed, group) || failed != nil && failed.Action == action && failed.Group == group {
 			continue
 		}
-		fmt.Fprintf(text, "  Not attempted: %s %s\n", action, reportText(group))
+		fmt.Fprintln(text, "  "+style.label("Not attempted"), action, reportText(group))
 	}
 }
 
@@ -341,9 +341,10 @@ func writeIntent(writer io.Writer, jsonOutput bool, accepted intent.Intent, stat
 	style := newTextStyle(writer)
 	var text strings.Builder
 	fmt.Fprintf(&text, "%s %s\n", style.title(reportText(accepted.Source+"/"+accepted.ID)), accepted.PhaseAt(now))
-	fmt.Fprintf(&text, "  Subject: %s\n", reportText(accepted.Subject))
-	fmt.Fprintf(&text, "  Starts: %s\n  Ends: %s\n", accepted.StartsAt.Format(time.RFC3339), accepted.EndsAt.Format(time.RFC3339))
-	fmt.Fprintf(&text, "  Updated: %s\n", accepted.UpdatedAt.Format(time.RFC3339))
+	fmt.Fprintln(&text, "  "+style.label("Subject"), reportText(accepted.Subject))
+	fmt.Fprintln(&text, "  "+style.label("Starts"), accepted.StartsAt.Format(time.RFC3339))
+	fmt.Fprintln(&text, "  "+style.label("Ends"), accepted.EndsAt.Format(time.RFC3339))
+	fmt.Fprintln(&text, "  "+style.label("Updated"), accepted.UpdatedAt.Format(time.RFC3339))
 	for _, field := range []struct {
 		name  string
 		value *time.Time
@@ -352,14 +353,14 @@ func writeIntent(writer io.Writer, jsonOutput bool, accepted intent.Intent, stat
 		{"Next intent boundary", state.NextTransitionAt}, {"Next retry", state.NextRetryAt},
 	} {
 		if field.value != nil {
-			fmt.Fprintf(&text, "  %s: %s\n", field.name, field.value.Format(time.RFC3339))
+			fmt.Fprintln(&text, "  "+style.label(field.name), field.value.Format(time.RFC3339))
 		}
 	}
 	if state.LastAttemptAt == nil {
-		text.WriteString("  Last attempt: none\n")
+		fmt.Fprintln(&text, "  "+style.label("Last attempt"), "none")
 	}
 	if state.RetryCount != 0 {
-		fmt.Fprintf(&text, "  Retry count: %d\n", state.RetryCount)
+		fmt.Fprintln(&text, "  "+style.label("Retry count"), state.RetryCount)
 	}
 	if state.LastError != "" {
 		fmt.Fprintf(&text, "  %s %s\n", style.paint("✗ Last error:", color.FgHiRed), reportText(state.LastError))
